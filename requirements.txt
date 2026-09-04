@@ -1,0 +1,4 @@
+openai>=1.0.0
+PyYAML>=5.4
+numpy>=1.19
+# ROS Noetic + ikpy + piper_msgs 来自 robot_ws / conda py38，不要在这里重复安装 rospy

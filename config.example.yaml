@@ -1,0 +1,94 @@
+# Piper 机械臂 Agent 配置
+# 复制为 config.yaml 后按本机路径修改。不要把 API key 提交进 git。
+# 底层能力来自 robot_ws（graspflow / single_arm / piper_sdk）
+
+robot_ws: /home/ap/robot_ws
+graspflow_src: /home/ap/robot_ws/src/graspflow/src
+urdf: /home/ap/robot_ws/src/graspflow/src/piper_ros/src/piper_description/urdf/piper_description.urdf
+
+ros:
+  node_name: arm_agent
+  # 与 piper_separated_ctrl_node / RobotController 对齐
+  joint_ctrl_topic: /joint_ctrl
+  gripper_ctrl_topic: /gripper_ctrl
+  joint_states_topic: /robot/joint_states
+  status_topic: /robot/status
+  joint_states_stale_s: 1.0
+  enable_srv: /robot/enable_srv
+  stop_srv: /robot/stop_srv
+  reset_srv: /robot/reset_srv
+  gripper_srv: /robot/gripper_srv
+  bottles_topic: /all_detected_objects
+  hands_topic: /hands_positions
+  hands_topic_3: /hands_positions_3
+  start_grasp_topic: /start_grasp
+  activation_topic: /activation
+  grasp_state_topic: /grasp_flow_state
+  service_timeout: 8.0
+
+named_poses:
+  home: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  # graspflow planner_flow 观察位
+  watch: [0.0, 1.0952041, 0.0, 0.0, -0.95232029, 0.0]
+  watch_alt_left: [-0.20969, 0.99855, -0.084499, 0.028556, -0.7589, -0.09971]
+  watch_alt_right: [0.092157, 0.9907, -0.081934, -0.011967, -0.7795, 0.099675]
+  watch_hand: [0.0, 1.1357614, -0.47569788, 0.0, -0.55278292, 0.0]
+
+gripper:
+  open: 0.069
+  close: 0.0
+  max: 0.07
+  grasp_success_min: 0.015
+  hold_max: 0.055
+
+motion:
+  default_joint_velocity: 0.5
+  default_linear_velocity: 0.1
+  approach_distance: 0.12
+  grasp_distance: 0.02
+  z_min: 0.06
+  z_max: 0.12
+
+workspace:
+  # robot_base_link，单位米；超出会拒绝运动
+  xy_min: 0.15
+  xy_max: 0.70
+  z_floor: 0.03
+  z_ceil: 0.45
+
+search:
+  # 当前视野没有瓶子时，按顺序转到这些观察位再检测（中 → 左 → 右）
+  poses: [watch, watch_alt_left, watch_alt_right]
+  detect_wait: 2.5
+  settle_s: 0.4
+
+handover:
+  # 对齐 planner_flow._handle_delivering / HandDetector.get_target_hand
+  watch_pose: watch_hand
+  hand_y_min: -0.3
+  hand_y_max: 0.3
+  hand_z_min: 0.04
+  hand_z_max: 0.45
+  hand_max_x: 0.75
+  approach_distance: 0.05
+  lift_z: 0.08
+  place_z_offset: 0.04
+  retreat_distance: 0.10
+  wait_timeout: 30.0
+  reset_watch_s: 5.0
+  place_velocity: 0.1
+  lift_if_z_below: 0.15
+  hand_max_age: 0.8
+
+llm:
+  base_url: https://api.deepseek.com/v1
+  model: deepseek-chat
+  # 留空则读取环境变量 DEEPSEEK_API_KEY（推荐）
+  api_key: ""
+  api_key_env: DEEPSEEK_API_KEY
+  temperature: 0.2
+  max_tokens: 2048
+
+stack:
+  kill_script: /home/ap/kill_robot_all.sh
+  start_script: /home/ap/start_arm_dev.sh
