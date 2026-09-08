@@ -23,6 +23,8 @@ class ArmConfig:
     stack: dict = field(default_factory=dict)
     search: dict = field(default_factory=dict)
     handover: dict = field(default_factory=dict)
+    loop: dict = field(default_factory=dict)
+    grasp_retry: dict = field(default_factory=dict)
 
     @property
     def home(self):
@@ -46,4 +48,6 @@ def load_config(path: str = None) -> ArmConfig:
         stack=raw.get("stack", {}),
         search=raw.get("search", {}),
         handover=raw.get("handover", {}),
+        loop=raw.get("loop", {}),
+        grasp_retry=raw.get("grasp_retry", {}),
     )

@@ -39,7 +39,11 @@ gripper:
   close: 0.0
   max: 0.07
   grasp_success_min: 0.015
-  hold_max: 0.055
+  hold_max: 0.062
+  empty_closed: 0.012
+  effort_hold_min: 0.25
+  hold_near_ee_m: 0.12
+  hold_far_ee_m: 0.20
 
 motion:
   default_joint_velocity: 0.5
@@ -61,6 +65,28 @@ search:
   poses: [watch, watch_alt_left, watch_alt_right]
   detect_wait: 2.5
   settle_s: 0.4
+
+loop:
+  # 抓取接近时把 commanded / actual 交给监督 LLM，打断后对同一瓶重下发
+  enabled: true
+  use_llm: true
+  judge_interval_s: 0.8
+  llm_timeout_s: 2.0
+  min_drift_m: 0.03
+  hard_interrupt_m: 0.03
+  bottle_max_age_s: 0.8
+  lost_abort_s: 2.0
+  commit_distance: 0.03
+  assoc_max_m: 0.25
+  max_retargets: 8
+
+grasp_retry:
+  # 没夹住时不回 home：在失败点附近后退、再检测、再夹
+  max_attempts: 3
+  retreat_m: 0.12
+  nearby_m: 0.30
+  detect_wait: 2.0
+  settle_s: 0.35
 
 handover:
   # 对齐 planner_flow._handle_delivering / HandDetector.get_target_hand

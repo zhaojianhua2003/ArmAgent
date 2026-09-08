@@ -22,7 +22,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "get_robot_state",
-            "description": "读取机械臂当前 6 关节角度（弧度）和夹爪开合（米，0=闭合，约 0.07=全开）。holding_bottle=true 才表示本次已经抓住瓶子；夹爪半开且 grasped_this_session=false 时视为空手，用户要瓶子必须 grasp_and_handover。成功时 connected=true。若 ok=false/connected=false，不要把缺省全零当成 home。",
+            "description": "读取机械臂状态，并附带程序计算的 holding_bottle：比较末端 ee_xyz 与瓶子 bottle_xyz（ee_to_bottle_m）。>=0.20m 是桌上没夹着，<=0.12m 是夹着。不要自己根据 gripper 开度判断。",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -223,7 +223,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_object_at",
-            "description": "对给定 xyz 执行完整抓取：接近 -> 前探到约 2cm -> 闭合夹爪 -> 根据夹爪开度判断是否抓住。",
+            "description": "对给定 xyz 抓取。没夹住不会回 home，会在失败点附近后退、再检测、再夹（最多几次）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -256,7 +256,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_detected_bottle",
-            "description": "检测视野中置信度最高的瓶子并抓取。默认会先 search_bottle：watch → 左观察位 → 右观察位，找到后再抓。需要检测节点在运行。抓完要递到手用 grasp_and_handover。",
+            "description": "检测并抓取瓶子。默认先 search_bottle 扫视。没夹住时在失败点附近重试，不要自己回 home 或重新全桌扫视。抓完要递到手用 grasp_and_handover。",
             "parameters": {
                 "type": "object",
                 "properties": {

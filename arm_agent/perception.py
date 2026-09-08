@@ -64,6 +64,7 @@ class Perception:
                 "x": float(pos["x"]),
                 "y": float(pos["y"]),
                 "z": float(pos["z"]),
+                "_wall": time.time(),
             })
         with self._lock:
             self._bottles = bottles
@@ -122,7 +123,7 @@ class Perception:
             return False
 
     def detect_bottles(self, wait: float = 5.0) -> dict:
-        """等待检测话题上的一帧。detector 只在看到 bottle/cup 时才发布，所以无瓶子会超时。"""
+        """等到一帧带有效 3D 的瓶子。detector 每帧都会发空 JSON，空帧不算看到。"""
         import rospy
         from std_msgs.msg import String
 
@@ -138,27 +139,48 @@ class Perception:
                     "相机已起来后可再执行: roslaunch graspflow start_detection.launch"
                 ).format(topic),
             }
-        try:
-            msg = rospy.wait_for_message(topic, String, timeout=float(wait))
-            self._on_bottles(msg)
-        except rospy.ROSException:
+        deadline = time.time() + float(wait)
+        saw_msg = False
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                msg = rospy.wait_for_message(topic, String, timeout=min(0.4, remaining))
+                saw_msg = True
+                self._on_bottles(msg)
+            except rospy.ROSException:
+                continue
+            with self._lock:
+                bottles = list(self._bottles)
+            if bottles:
+                now = time.time()
+                bottles = [self._public_bottle(b, now) for b in bottles]
+                return {
+                    "ok": True,
+                    "count": len(bottles),
+                    "bottles": bottles,
+                    "message": "detected {} bottle(s)".format(len(bottles)),
+                }
+        if not saw_msg:
             return {
                 "ok": False,
                 "count": 0,
                 "bottles": [],
                 "error": (
-                    "detector 在跑，但 {}s 内没有瓶子消息。"
-                    "detector_mdepth 只在画面里识别到 bottle/cup（置信度>=0.3）才发布；"
-                    "也可能 YOLO 还在加载，稍后再试。"
+                    "detector 在跑，但 {}s 内 /all_detected_objects 没有任何消息。"
+                    "YOLO 还在加载，或检测节点卡住。"
                 ).format(wait),
             }
-        with self._lock:
-            bottles = list(self._bottles)
         return {
-            "ok": True,
-            "count": len(bottles),
-            "bottles": bottles,
-            "message": "detected {} bottle(s)".format(len(bottles)) if bottles else "no bottles in recent detections",
+            "ok": False,
+            "count": 0,
+            "bottles": [],
+            "error": (
+                "画面上 YOLO 画框不等于 Agent 看到瓶子。"
+                "{}s 内 /all_detected_objects 没有有效 3D 坐标："
+                "深度无效、距离相机 <0.1m（夹在爪子里常见）、或 TF 失败都会丢掉。"
+            ).format(wait),
         }
 
     def detect_hands(self, wait: float = 5.0) -> dict:
@@ -192,11 +214,27 @@ class Perception:
             "message": "detected {} hand(s)".format(len(hands)) if hands else "no hands in recent detections",
         }
 
+    def _public_bottle(self, b: dict, now: float = None) -> dict:
+        now = time.time() if now is None else now
+        out = {k: v for k, v in b.items() if k != "_wall"}
+        out["age_s"] = round(now - float(b.get("_wall", now)), 3)
+        return out
+
+    def cached_bottles(self, max_age: float = 2.0):
+        with self._lock:
+            bottles = list(self._bottles)
+        now = time.time()
+        out = [self._public_bottle(b, now) for b in bottles]
+        if max_age and max_age > 0:
+            out = [b for b in out if float(b.get("age_s", 0)) <= max_age]
+        return out
+
     def best_bottle(self) -> Optional[dict]:
         with self._lock:
             if not self._bottles:
                 return None
-            return max(self._bottles, key=lambda b: b.get("confidence", 0.0))
+            best = max(self._bottles, key=lambda b: b.get("confidence", 0.0))
+        return self._public_bottle(best)
 
     def clear_bottles(self):
         with self._lock:
@@ -237,15 +275,30 @@ class Perception:
             return None
         return min(valid, key=lambda h: float(h.get("x", 0.0)))
 
-    def closest_bottle(self, ref: List[float], min_dist: float = 0.06) -> Optional[dict]:
+    def closest_bottle(
+        self,
+        ref: List[float],
+        min_dist: float = 0.06,
+        max_age: float = 0.0,
+        max_dist: float = None,
+    ) -> Optional[dict]:
         with self._lock:
             bottles = list(self._bottles)
         if not bottles:
             return None
+        now = time.time()
         best, best_d = None, 1e9
         rx, ry, rz = ref
         for b in bottles:
+            age = now - float(b.get("_wall", now))
+            if max_age > 0 and age > max_age:
+                continue
             d = ((b["x"] - rx) ** 2 + (b["y"] - ry) ** 2 + (b["z"] - rz) ** 2) ** 0.5
             if d < best_d:
                 best, best_d = b, d
-        return best
+        if best is None:
+            return None
+        if max_dist is not None and best_d > float(max_dist):
+            return None
+        _ = min_dist  # 兼容旧调用；关联距离用 max_dist
+        return self._public_bottle(best, now)

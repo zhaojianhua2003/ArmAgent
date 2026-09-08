@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """高层技能：接近、抓取、扫视搜索。流程对齐 graspflow planner_flow。"""
+import json
 import math
+import os
 import time
 
 from .kinematics import calculate_approach_position, calculate_approach_position_to_hand
+from .motion_judge import MotionJudge, MotionLoop
 
 
 class Skills:
@@ -14,6 +17,8 @@ class Skills:
         self.perception = perception
         self.cfg = cfg
         self._last_grasp_xyz = None
+        self._judge = MotionJudge(cfg)
+        self._maybe_restore_grasp()
 
     def _check_workspace(self, x, y, z, loose=False):
         ws = self.cfg.workspace
@@ -30,14 +35,14 @@ class Skills:
             return False, "target z={:.3f}m out of workspace".format(z)
         return True, ""
 
-    def _move_to_xyz(
+    def _plan_to_xyz(
         self,
         x, y, z,
         distance=None,
-        max_velocity=None,
         clip_z=True,
         loose_ws=False,
         orient=None,
+        quick=False,
     ):
         ok, err = self._check_workspace(x, y, z, loose=loose_ws)
         if not ok:
@@ -53,11 +58,11 @@ class Skills:
         state = self.robot.get_state()
         initial = state.get("joints") if state.get("ok") else None
         orient_xyz = list(orient) if orient is not None else [x, y, z]
-        # 姿态按物体径向算，不要用后退后的接近点（planner_flow 同样用 target_position）
         ik = self.kin.solve_ik(
             pos[0], pos[1], pos[2],
             initial_joints=initial,
             orient_xyz=orient_xyz,
+            quick=quick,
         )
         if not ik.get("reachable"):
             return {
@@ -66,9 +71,36 @@ class Skills:
                     ik.get("position_error", -1), ik.get("orientation_error", -1)
                 ),
                 "ik": ik,
+                "target_xyz": pos,
             }
-        moved = self.robot.move_joints(ik["joints"], max_velocity=max_velocity)
-        moved["target_xyz"] = pos
+        return {"ok": True, "target_xyz": pos, "ik": ik, "joints": ik["joints"]}
+
+    def _move_to_xyz(
+        self,
+        x, y, z,
+        distance=None,
+        max_velocity=None,
+        clip_z=True,
+        loose_ws=False,
+        orient=None,
+        stop_func=None,
+        quick=False,
+    ):
+        planned = self._plan_to_xyz(
+            x, y, z,
+            distance=distance,
+            clip_z=clip_z,
+            loose_ws=loose_ws,
+            orient=orient,
+            quick=quick,
+        )
+        if not planned.get("ok"):
+            return planned
+        moved = self.robot.move_joints(
+            planned["joints"], max_velocity=max_velocity, stop_func=stop_func
+        )
+        moved["target_xyz"] = planned["target_xyz"]
+        ik = planned["ik"]
         moved["ik"] = {
             k: ik[k]
             for k in ("reachable", "position_error", "orientation_error", "joints", "relaxed")
@@ -100,7 +132,105 @@ class Skills:
         return last
 
     def grasp_object_at(self, x, y, z, max_velocity=None):
-        """接近 -> 前探 -> 闭合夹爪 -> 检查是否抓住。"""
+        """接近 -> 前探 -> 合爪。没夹住则在失败点附近后退重检再夹，不回 home。"""
+        retry_cfg = self.cfg.grasp_retry or {}
+        max_attempts = int(retry_cfg.get("max_attempts", 3))
+        attempts = []
+        target = [float(x), float(y), float(z)]
+        last = None
+        for i in range(max(1, max_attempts)):
+            result = self._grasp_object_at_once(
+                target[0], target[1], target[2], max_velocity=max_velocity
+            )
+            result["attempt"] = i + 1
+            attempts.append({
+                "attempt": i + 1,
+                "ok": result.get("ok"),
+                "stage": result.get("stage"),
+                "target": list(target),
+                "message": result.get("message") or result.get("error"),
+            })
+            last = result
+            if result.get("ok"):
+                result["attempts"] = attempts
+                return result
+            if i + 1 >= max_attempts:
+                break
+            recovered = self._recover_near_miss(target, max_velocity=max_velocity)
+            attempts[-1]["recover"] = {
+                "ok": recovered.get("ok"),
+                "error": recovered.get("error"),
+                "xyz": recovered.get("xyz"),
+            }
+            if not recovered.get("ok"):
+                result["attempts"] = attempts
+                result["stage"] = "retry_search"
+                result["error"] = recovered.get("error") or result.get("error") or "grasp missed, no bottle nearby"
+                return result
+            target = recovered["xyz"]
+        if last is None:
+            last = {"ok": False, "error": "grasp not attempted", "stage": "grasp"}
+        last["attempts"] = attempts
+        return last
+
+    def _grasp_object_at_once(self, x, y, z, max_velocity=None):
+        if (self.cfg.loop or {}).get("enabled", False):
+            return self._grasp_object_at_supervised(x, y, z, max_velocity=max_velocity)
+        return self._grasp_object_at_open_loop(x, y, z, max_velocity=max_velocity)
+
+    def _recover_near_miss(self, near_xyz, max_velocity=None):
+        """没夹住：张开夹爪，在失败点径向后退，就近检测同一瓶。不回 home / watch。"""
+        retry_cfg = self.cfg.grasp_retry or {}
+        retreat = float(retry_cfg.get("retreat_m", 0.12))
+        nearby = float(retry_cfg.get("nearby_m", 0.30))
+        wait = float(retry_cfg.get("detect_wait", 2.0))
+        settle = float(retry_cfg.get("settle_s", 0.35))
+
+        self.robot.open_gripper(wait=False)
+        moved = self._move_to_xyz(
+            near_xyz[0], near_xyz[1], near_xyz[2],
+            distance=retreat,
+            max_velocity=max_velocity,
+            quick=True,
+        )
+        if hasattr(self.perception, "clear_bottles"):
+            self.perception.clear_bottles()
+        if settle > 0:
+            time.sleep(settle)
+        det = self.perception.detect_bottles(wait=wait)
+        bottle = None
+        if hasattr(self.perception, "closest_bottle"):
+            bottle = self.perception.closest_bottle(near_xyz, max_age=1.2, max_dist=nearby)
+        if bottle is None:
+            bottle = self.perception.best_bottle() if hasattr(self.perception, "best_bottle") else None
+            if bottle is not None:
+                d = math.sqrt(
+                    (bottle["x"] - near_xyz[0]) ** 2
+                    + (bottle["y"] - near_xyz[1]) ** 2
+                    + (bottle["z"] - near_xyz[2]) ** 2
+                )
+                if d > nearby:
+                    bottle = None
+        if not bottle:
+            return {
+                "ok": False,
+                "error": "no bottle within {:.2f}m of miss {}".format(
+                    nearby, [round(v, 3) for v in near_xyz]
+                ),
+                "detection": det,
+                "retreat": {"ok": moved.get("ok"), "target_xyz": moved.get("target_xyz")},
+            }
+        print("[grasp-retry] nearby bottle ({:.3f}, {:.3f}, {:.3f})".format(
+            bottle["x"], bottle["y"], bottle["z"]
+        ))
+        return {
+            "ok": True,
+            "xyz": [float(bottle["x"]), float(bottle["y"]), float(bottle["z"])],
+            "bottle": bottle,
+            "retreat": {"ok": moved.get("ok"), "target_xyz": moved.get("target_xyz")},
+        }
+
+    def _grasp_object_at_open_loop(self, x, y, z, max_velocity=None):
         approach_d = float(self.cfg.motion.get("approach_distance", 0.12))
         grasp_d = float(self.cfg.motion.get("grasp_distance", 0.02))
         vel = max_velocity if max_velocity is not None else float(
@@ -117,22 +247,239 @@ class Skills:
             grasp["stage"] = "grasp_move"
             return grasp
 
+        result = self._close_and_check(grasp, x, y, z)
+        result["approach"] = approach.get("target_xyz")
+        return result
+
+    def _close_and_check(self, grasp, x, y, z):
         self.robot.close_gripper(wait=False)
         time.sleep(0.6)
         state = self.robot.get_state()
         gripper = float(state.get("gripper", 0.0))
-        gmin = float(self.cfg.gripper.get("grasp_success_min", 0.015))
-        success = gripper > gmin
+        est = self.estimate_holding(state)
+        success = bool(est.get("holding"))
         if success:
-            self._last_grasp_xyz = list(grasp.get("target_xyz") or [x, y, z])
+            self._persist_grasp(grasp.get("target_xyz") or [x, y, z])
         return {
             "ok": success,
-            "message": "grasp success" if success else "grasp failed (gripper too closed, maybe empty)",
+            "message": "grasp success" if success else "grasp failed: {}".format(est.get("reason")),
             "gripper": gripper,
-            "approach": approach.get("target_xyz"),
+            "holding": est,
             "grasp_xyz": grasp.get("target_xyz"),
             "stage": "done",
         }
+
+    def _pick_approach_distance(self, x, y, z, start_d):
+        distances = [start_d]
+        for d in (0.10, 0.08, 0.06, 0.04):
+            if d < start_d:
+                distances.append(d)
+        last = None
+        for d in distances:
+            planned = self._plan_to_xyz(x, y, z, distance=d, quick=True)
+            if planned.get("ok"):
+                return d, planned
+            last = planned
+        return None, last
+
+    def _tracked_bottle(self, lock, loop_cfg):
+        max_age = float(loop_cfg.get("bottle_max_age_s", 0.8))
+        max_dist = float(loop_cfg.get("assoc_max_m", 0.25))
+        return self.perception.closest_bottle(lock, max_age=max_age, max_dist=max_dist)
+
+    def _loop_snapshot(self, state):
+        loop_cfg = self.cfg.loop or {}
+        target = list(state["target"])
+        lock = list(state["lock"])
+        distance = float(state["distance"])
+        stage = state["stage"]
+        ee, _ = self._current_xyz()
+        bottle = self._tracked_bottle(lock, loop_cfg)
+        commanded = calculate_approach_position(target, distance=distance)
+        commanded[2] = self.kin.clip_grasp_z(commanded[2])
+        bottle_xyz = [bottle["x"], bottle["y"], bottle["z"]] if bottle else None
+        bottle_age = None if not bottle else float(bottle.get("age_s", 0.0))
+        max_age = float(loop_cfg.get("bottle_max_age_s", 0.8))
+        fresh = bool(bottle) and bottle_age is not None and bottle_age <= max_age
+        commit_d = float(loop_cfg.get("commit_distance", 0.03))
+
+        def _err(a, b):
+            if not a or not b:
+                return None
+            return round(math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3))), 4)
+
+        ee_to_cmd = _err(ee, commanded)
+        drift = _err(bottle_xyz, target)
+        ee_to_bottle = _err(ee, bottle_xyz)
+        commit_zone = False
+        if ee_to_bottle is not None:
+            commit_zone = ee_to_bottle <= commit_d
+        elif ee_to_cmd is not None:
+            commit_zone = ee_to_cmd <= commit_d and stage == "grasp_commit"
+
+        return {
+            "stage": stage,
+            "commanded_target_xyz": [round(v, 4) for v in target],
+            "commanded_ee_xyz": [round(v, 4) for v in commanded],
+            "actual_ee_xyz": [round(v, 4) for v in ee] if ee else None,
+            "detected_bottle": (
+                {
+                    "x": round(bottle["x"], 4),
+                    "y": round(bottle["y"], 4),
+                    "z": round(bottle["z"], 4),
+                    "confidence": round(float(bottle.get("confidence", 0.0)), 3),
+                    "age_s": bottle_age,
+                }
+                if bottle
+                else None
+            ),
+            "bottle_fresh": fresh,
+            "bottle_age_s": bottle_age,
+            "commit_zone": commit_zone,
+            "errors": {
+                "ee_to_commanded_m": ee_to_cmd,
+                "bottle_drift_m": drift,
+                "ee_to_bottle_m": ee_to_bottle,
+            },
+            "retargets": int(state.get("retargets", 0)),
+        }
+
+    def _apply_retarget(self, state, loop_cfg):
+        bottle = self._tracked_bottle(state["lock"], loop_cfg)
+        if not bottle:
+            return None, {"ok": False, "error": "lost tracked bottle", "stage": "lost_track"}
+        xyz = [bottle["x"], bottle["y"], bottle["z"]]
+        start_d = float(self.cfg.motion.get("approach_distance", 0.12))
+        d, planned = self._pick_approach_distance(xyz[0], xyz[1], xyz[2], start_d)
+        if d is None:
+            return None, planned or {"ok": False, "error": "retarget IK failed", "stage": "approach"}
+        state["lock"] = xyz
+        state["target"] = xyz
+        state["distance"] = d
+        state["stage"] = "approach"
+        state["retargets"] = int(state.get("retargets", 0)) + 1
+        return bottle, None
+
+    def _grasp_object_at_supervised(self, x, y, z, max_velocity=None):
+        """接近过程把目标/实际位置交给监督 LLM，打断后对同一瓶重下发。"""
+        loop_cfg = self.cfg.loop or {}
+        approach_d = float(self.cfg.motion.get("approach_distance", 0.12))
+        grasp_d = float(self.cfg.motion.get("grasp_distance", 0.02))
+        vel = max_velocity if max_velocity is not None else float(
+            self.cfg.motion.get("default_joint_velocity", 0.5)
+        )
+        max_retargets = int(loop_cfg.get("max_retargets", 8))
+
+        d, planned = self._pick_approach_distance(x, y, z, approach_d)
+        if d is None:
+            fail = planned or {"ok": False, "error": "approach IK failed"}
+            fail["stage"] = "approach"
+            return fail
+
+        state = {
+            "stage": "approach",
+            "target": [float(x), float(y), float(z)],
+            "lock": [float(x), float(y), float(z)],
+            "distance": d,
+            "retargets": 0,
+        }
+        self.robot.open_gripper(wait=False)
+        loop = MotionLoop(self._judge, lambda: self._loop_snapshot(state), self.cfg)
+        last_approach = None
+        try:
+            loop.start()
+            while True:
+                if int(state.get("retargets", 0)) > max_retargets:
+                    return {
+                        "ok": False,
+                        "error": "too many retargets ({})".format(max_retargets),
+                        "stage": "approach",
+                        "loop": loop.decisions,
+                    }
+                tgt = state["target"]
+                if state["stage"] == "approach":
+                    moved = self._move_to_xyz(
+                        tgt[0], tgt[1], tgt[2],
+                        distance=state["distance"],
+                        max_velocity=vel,
+                        stop_func=loop.should_interrupt,
+                        quick=True,
+                    )
+                    last_approach = moved
+                    if moved.get("interrupted"):
+                        decision = loop.consume()
+                        action = decision.get("action")
+                        if action == "abort":
+                            return {
+                                "ok": False,
+                                "error": decision.get("reason") or "loop abort",
+                                "stage": "approach",
+                                "loop": loop.decisions,
+                            }
+                        if action == "commit":
+                            state["stage"] = "grasp_commit"
+                            state["distance"] = grasp_d
+                            continue
+                        if action == "retarget":
+                            _, err = self._apply_retarget(state, loop_cfg)
+                            if err:
+                                err["loop"] = loop.decisions
+                                return err
+                            continue
+                        continue
+                    if not moved.get("ok"):
+                        moved["stage"] = "approach"
+                        moved["loop"] = loop.decisions
+                        return moved
+                    bottle = self._tracked_bottle(state["lock"], loop_cfg)
+                    if bottle:
+                        drift = math.sqrt(
+                            (bottle["x"] - tgt[0]) ** 2
+                            + (bottle["y"] - tgt[1]) ** 2
+                            + (bottle["z"] - tgt[2]) ** 2
+                        )
+                        if drift >= float(loop_cfg.get("hard_interrupt_m", 0.03)):
+                            _, err = self._apply_retarget(state, loop_cfg)
+                            if err:
+                                err["loop"] = loop.decisions
+                                return err
+                            continue
+                    state["stage"] = "grasp_commit"
+                    state["distance"] = grasp_d
+                    continue
+
+                moved = self._move_to_xyz(
+                    tgt[0], tgt[1], tgt[2],
+                    distance=grasp_d,
+                    max_velocity=vel,
+                    stop_func=loop.should_interrupt,
+                    quick=True,
+                )
+                if moved.get("interrupted"):
+                    decision = loop.consume()
+                    action = decision.get("action")
+                    if action == "abort":
+                        return {
+                            "ok": False,
+                            "error": decision.get("reason") or "loop abort during grasp",
+                            "stage": "grasp_move",
+                            "loop": loop.decisions,
+                        }
+                    if action == "retarget":
+                        # 最后 3cm 不追视觉，恢复合爪
+                        continue
+                    continue
+                if not moved.get("ok"):
+                    moved["stage"] = "grasp_move"
+                    moved["loop"] = loop.decisions
+                    return moved
+                result = self._close_and_check(moved, tgt[0], tgt[1], tgt[2])
+                result["approach"] = (last_approach or {}).get("target_xyz")
+                result["loop"] = loop.decisions
+                result["retargets"] = state.get("retargets", 0)
+                return result
+        finally:
+            loop.stop()
 
     def search_bottle(self, max_velocity=None):
         """当前视野没有瓶子时，按中 / 左 / 右观察位扫视检测。对齐 planner_flow 的 watch_qpos。"""
@@ -239,38 +586,274 @@ class Skills:
         result.update(extra)
         return result
 
-    def _gripper_looks_holding(self, gripper):
-        gmin = float(self.cfg.gripper.get("grasp_success_min", 0.015))
-        gmax = float(self.cfg.gripper.get("hold_max", 0.055))
-        return gmin < float(gripper) <= gmax
+    def _grasp_state_path(self):
+        return (self.cfg.ros or {}).get("grasp_state_path") or "/tmp/arm_agent_grasp.json"
+
+    def _persist_grasp(self, xyz):
+        self._last_grasp_xyz = [float(v) for v in list(xyz)[:3]]
+        try:
+            with open(self._grasp_state_path(), "w", encoding="utf-8") as f:
+                json.dump({"xyz": self._last_grasp_xyz, "t": time.time()}, f)
+        except Exception:
+            pass
+
+    def _clear_persisted_grasp(self):
+        self._last_grasp_xyz = None
+        path = self._grasp_state_path()
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+    def _maybe_restore_grasp(self):
+        """重启 chat 后用力矩/卡住/文件恢复 holding。"""
+        if self._last_grasp_xyz is not None:
+            return
+        try:
+            state = self.robot.get_state()
+        except Exception:
+            return
+        if not state.get("ok"):
+            return
+        path = self._grasp_state_path()
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                xyz = data.get("xyz")
+                if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
+                    self._last_grasp_xyz = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
+            except Exception:
+                pass
+        est = self.estimate_holding(state)
+        if est.get("holding"):
+            if self._last_grasp_xyz is None:
+                ee, _ = self._current_xyz(state)
+                self._persist_grasp(ee or [0.0, 0.0, 0.08])
+            return
+        if self._last_grasp_xyz is not None:
+            self._clear_persisted_grasp()
+
+    def _bottle_vs_ee(self, state, wait_bottles=0.0):
+        ee, _ = self._current_xyz(state)
+        if wait_bottles and wait_bottles > 0 and hasattr(self.perception, "detect_bottles"):
+            self.perception.detect_bottles(wait=float(wait_bottles))
+        bottles = []
+        if hasattr(self.perception, "cached_bottles"):
+            bottles = self.perception.cached_bottles(max_age=2.5)
+        elif hasattr(self.perception, "best_bottle"):
+            b = self.perception.best_bottle()
+            if b:
+                bottles = [b]
+        bottle = None
+        dist = None
+        if ee and bottles:
+            best, best_d = None, 1e9
+            for b in bottles:
+                d = math.sqrt(
+                    (float(b["x"]) - ee[0]) ** 2
+                    + (float(b["y"]) - ee[1]) ** 2
+                    + (float(b["z"]) - ee[2]) ** 2
+                )
+                if d < best_d:
+                    best, best_d = b, d
+            bottle, dist = best, round(best_d, 4)
+        elif bottles:
+            bottle = max(bottles, key=lambda b: float(b.get("confidence", 0.0)))
+        pub = None
+        if bottle:
+            pub = {
+                "x": round(float(bottle["x"]), 4),
+                "y": round(float(bottle["y"]), 4),
+                "z": round(float(bottle["z"]), 4),
+                "confidence": round(float(bottle.get("confidence", 0.0)), 3),
+                "age_s": bottle.get("age_s"),
+            }
+        ee_pub = [round(v, 4) for v in ee] if ee else None
+        pubs = []
+        for b in bottles:
+            pubs.append({
+                "x": round(float(b["x"]), 4),
+                "y": round(float(b["y"]), 4),
+                "z": round(float(b["z"]), 4),
+                "confidence": round(float(b.get("confidence", 0.0)), 3),
+            })
+        return ee_pub, pub, dist, pubs
+
+    def estimate_holding(self, state=None, wait_bottles=0.0):
+        """用末端位姿 + 瓶子 3D 判断是否夹着。瓶子离夹爪远=桌上，近=夹着。"""
+        if state is None:
+            state = self.robot.get_state()
+        gcfg = self.cfg.gripper or {}
+        empty_closed = float(gcfg.get("empty_closed", 0.012))
+        open_pos = float(gcfg.get("open", 0.069)) * 0.92
+        effort_min = float(gcfg.get("effort_hold_min", 0.25))
+        near_m = float(gcfg.get("hold_near_ee_m", 0.12))
+        far_m = float(gcfg.get("hold_far_ee_m", 0.20))
+        g = float(state.get("gripper", 0.0) or 0.0) if state else 0.0
+        effort = float(state.get("gripper_effort", 0.0) or 0.0) if state else 0.0
+        cmd = state.get("gripper_cmd") if state else None
+        votes = []
+        ee = bottle = dist = None
+        bottles = []
+
+        def _pack(holding, confidence, reason):
+            return {
+                "holding": holding,
+                "confidence": confidence,
+                "reason": reason,
+                "votes": list(votes),
+                "gripper": round(g, 4),
+                "gripper_effort": round(effort, 4),
+                "gripper_cmd": cmd,
+                "ee_xyz": ee,
+                "bottle_xyz": bottle,
+                "ee_to_bottle_m": dist,
+                "bottles": bottles,
+            }
+
+        if not state or not state.get("ok"):
+            return _pack(False, "none", "no robot state")
+
+        ee, bottle, dist, bottles = self._bottle_vs_ee(state, wait_bottles=wait_bottles)
+
+        if dist is not None and dist >= far_m:
+            return _pack(
+                False, "high",
+                "bottle is {:.3f}m from gripper (on table, not held)".format(dist),
+            )
+        if dist is not None and dist <= near_m and g > empty_closed:
+            votes.append("bottle_at_ee")
+            return _pack(
+                True, "high",
+                "bottle is {:.3f}m from gripper (held)".format(dist),
+            )
+
+        if g >= open_pos:
+            return _pack(False, "high", "gripper fully open")
+        if g <= empty_closed:
+            return _pack(False, "high", "gripper fully closed (empty)")
+
+        if cmd is not None and float(cmd) <= 0.01:
+            votes.append("close_stalled")
+        if cmd is not None and float(cmd) >= 0.06:
+            votes.append("open_stalled")
+        if effort >= effort_min:
+            votes.append("effort")
+
+        if votes:
+            return _pack(
+                True,
+                "high" if len(votes) >= 2 else "medium",
+                ",".join(votes) + " (no 3D bottle at gripper; likely held/occluded)",
+            )
+        return _pack(
+            False, "low",
+            "mid-open, bottle not near gripper, no stall/effort",
+        )
+
+    def world_snapshot(self, wait_bottles=2.5):
+        """开对话时测一次：关节、夹爪、末端、瓶子位置、是否夹着。"""
+        state = self.robot.get_state()
+        est = self.estimate_holding(state, wait_bottles=wait_bottles)
+        holding = bool(est.get("holding"))
+        if holding:
+            if self._last_grasp_xyz is None:
+                self._persist_grasp(est.get("ee_xyz") or [0.0, 0.0, 0.08])
+        else:
+            self._clear_persisted_grasp()
+        hint = (
+            "夹着瓶子。用户要瓶子用 grasp_and_handover（跳过搜索）或 handover_to_hand。"
+            if holding else
+            "没夹着。瓶子若在桌上，用户要瓶子用 grasp_and_handover 去抓。"
+        )
+        return {
+            "ok": bool(state.get("ok")),
+            "connected": state.get("connected"),
+            "joints": state.get("joints"),
+            "gripper": est.get("gripper"),
+            "gripper_effort": est.get("gripper_effort"),
+            "ee_xyz": est.get("ee_xyz"),
+            "bottles": est.get("bottles") or [],
+            "bottle_xyz": est.get("bottle_xyz"),
+            "ee_to_bottle_m": est.get("ee_to_bottle_m"),
+            "holding_bottle": holding,
+            "holding_confidence": est.get("confidence"),
+            "holding_reason": est.get("reason"),
+            "holding_hint": hint,
+        }
+
+    def _gripper_looks_holding(self, gripper, state=None):
+        """兼容旧调用：用融合估计，而不是只看开度。"""
+        st = dict(state or {})
+        st.setdefault("gripper", gripper)
+        if "gripper_effort" not in st or "gripper_cmd" not in st:
+            live = self.robot.get_state()
+            if live.get("ok"):
+                st.setdefault("gripper_effort", live.get("gripper_effort", 0.0))
+                st.setdefault("gripper_cmd", live.get("gripper_cmd"))
+                st.setdefault("joints", live.get("joints"))
+                st.setdefault("ok", True)
+        return bool(self.estimate_holding(st).get("holding"))
 
     def _has_bottle(self):
-        """本次会话成功抓过，且夹爪开度仍像夹着东西。半开夹爪本身不能当已抓到瓶子。"""
+        """夹爪里是否有东西：力矩 / 卡住 / 近处检测，而不是开度区间。"""
+        self._maybe_restore_grasp()
         state = self.robot.get_state()
         if not state.get("ok"):
             return False, state
-        if self._last_grasp_xyz is None:
+        est = self.estimate_holding(state)
+        if not est.get("holding"):
+            if self._last_grasp_xyz is not None:
+                self._clear_persisted_grasp()
             return False, state
-        g = float(state.get("gripper", 0.0))
-        return self._gripper_looks_holding(g), state
+        if self._last_grasp_xyz is None:
+            ee, _ = self._current_xyz(state)
+            self._persist_grasp(ee or [0.0, 0.0, 0.08])
+        return True, state
 
     def holding_status(self, state=None):
-        """给 LLM 看的持瓶状态：没抓过就明确说空。"""
+        """给 LLM 看的持物状态。以程序估计为准，不要再猜开度。"""
         if state is None:
             state = self.robot.get_state()
-        g = float(state.get("gripper", 0.0)) if state else 0.0
-        grasped = self._last_grasp_xyz is not None
-        holding = bool(grasped and self._gripper_looks_holding(g))
+        est = self.estimate_holding(state)
+        holding = bool(est.get("holding"))
+        if holding and self._last_grasp_xyz is None:
+            ee, _ = self._current_xyz(state)
+            self._persist_grasp(ee or [0.0, 0.0, 0.08])
+        if not holding and self._last_grasp_xyz is not None:
+            self._clear_persisted_grasp()
         out = {
             "holding_bottle": holding,
-            "grasped_this_session": grasped,
-            "gripper": g,
+            "holding_confidence": est.get("confidence"),
+            "holding_reason": est.get("reason"),
+            "holding_votes": est.get("votes"),
+            "grasped_this_session": self._last_grasp_xyz is not None,
+            "gripper": est.get("gripper"),
+            "gripper_effort": est.get("gripper_effort"),
+            "gripper_cmd": est.get("gripper_cmd"),
+            "gripper_looks_holding": holding,
+            "ee_xyz": est.get("ee_xyz"),
+            "bottle_xyz": est.get("bottle_xyz"),
+            "ee_to_bottle_m": est.get("ee_to_bottle_m"),
+            "bottles": est.get("bottles") or [],
         }
-        if not grasped:
-            out["holding_hint"] = (
-                "本次尚未抓取。夹爪半开不等于手里有瓶子。"
-                "用户要瓶子请用 grasp_and_handover，不要 handover_to_hand。"
+        if est.get("bottle_xyz"):
+            near_m = float((self.cfg.gripper or {}).get("hold_near_ee_m", 0.12))
+            dist = est.get("ee_to_bottle_m")
+            out["vision_bottle_near_ee"] = (
+                est.get("bottle_xyz") if dist is not None and float(dist) <= near_m else None
             )
+        if holding:
+            out["holding_hint"] = (
+                "程序判断夹爪里有东西（{}，confidence={}）。"
+                "不要根据开度反驳。用户要瓶子用 grasp_and_handover 或 handover_to_hand。"
+            ).format(est.get("reason"), est.get("confidence"))
+        else:
+            out["holding_hint"] = (
+                "程序判断夹爪是空的（{}）。用户要瓶子用 grasp_and_handover 去桌上搜。"
+            ).format(est.get("reason"))
         return out
 
     def _current_xyz(self, state=None):
@@ -397,7 +980,7 @@ class Skills:
 
         self.robot.open_gripper(wait=True)
         time.sleep(0.3)
-        self._last_grasp_xyz = None
+        self._clear_persisted_grasp()
 
         retreat = calculate_approach_position(place, distance=retreat_d)
         self._move_to_xyz(
@@ -456,7 +1039,16 @@ class Skills:
         return result
 
     def grasp_and_handover(self, max_velocity=None, search=True):
-        """抓瓶子再递到人手。对齐 planner_flow DETECTING → GRASPING → HAND_* → DELIVERING。"""
+        """抓瓶子再递到人手。已经夹着则跳过搜索。"""
+        holding, _ = self._has_bottle()
+        if holding:
+            handed = self.handover_to_hand(max_velocity=max_velocity)
+            handed["grasp"] = {
+                "ok": True,
+                "skipped_search": True,
+                "message": "already holding bottle",
+            }
+            return handed
         grasped = self.grasp_detected_bottle(max_velocity=max_velocity, search=search)
         if not grasped.get("ok"):
             if not grasped.get("stage"):

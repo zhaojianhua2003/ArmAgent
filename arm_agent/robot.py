@@ -44,6 +44,7 @@ class Robot:
         self._js_topic = ros.get("joint_states_topic", "/robot/joint_states")
         self._status_topic = ros.get("status_topic", "/robot/status")
         self._stale_s = float(ros.get("joint_states_stale_s", 1.0))
+        self._gripper_cmd = None
 
         ensure_graspflow_path(cfg.graspflow_src)
         init_ros(ros.get("node_name", "arm_agent"))
@@ -232,10 +233,15 @@ class Robot:
 
         joints = [float(v) for v in list(msg.position[:6])]
         gripper = float(msg.position[6]) if len(msg.position) >= 7 else 0.0
+        gripper_effort = 0.0
+        if msg.effort and len(msg.effort) >= 7:
+            gripper_effort = float(msg.effort[6])
         return _ok(
             "current state",
             joints=joints,
             gripper=gripper,
+            gripper_effort=round(gripper_effort, 4),
+            gripper_cmd=self._gripper_cmd,
             connected=True,
             robot_status=status or "unknown",
             joint_states_age_s=round(age, 3),
@@ -285,16 +291,19 @@ class Robot:
         return self.move_joints(poses[name], max_velocity=max_velocity, wait=wait)
 
     def open_gripper(self, wait: bool = True):
+        self._gripper_cmd = float(self.cfg.gripper.get("open", 0.069))
         ok = self._controller.open_gripper(wait=wait)
         return _ok("gripper opened") if ok else _fail("open gripper failed")
 
     def close_gripper(self, wait: bool = False):
+        self._gripper_cmd = float(self.cfg.gripper.get("close", 0.0))
         ok = self._controller.close_gripper(wait=wait)
         return _ok("gripper closing") if ok else _fail("close gripper failed")
 
     def set_gripper(self, position: float, wait: bool = True):
         vmax = float(self.cfg.gripper.get("max", 0.07))
         position = max(0.0, min(float(position), vmax))
+        self._gripper_cmd = position
         ok = self._controller.move_gripper_interpolated(position, wait=wait)
         return _ok("gripper set", gripper=position) if ok else _fail("set gripper failed", gripper=position)
 

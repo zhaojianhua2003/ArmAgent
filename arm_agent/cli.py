@@ -34,7 +34,14 @@ def cmd_chat(args):
         pass
 
     rt = create_runtime(config_path=args.config, mock=args.mock)
-    agent = ArmAgent(rt)
+    print("Reading robot state and bottle positions...")
+    world = rt.skills.world_snapshot(wait_bottles=2.5)
+    print("holding_bottle={}  ee_to_bottle_m={}  reason={}".format(
+        world.get("holding_bottle"),
+        world.get("ee_to_bottle_m"),
+        world.get("holding_reason"),
+    ))
+    agent = ArmAgent(rt, world=world)
     mode = "MOCK" if args.mock else "REAL"
     print("ArmAgent [{}]. Type a task, quit to exit.".format(mode))
     while True:
@@ -67,6 +74,17 @@ def cmd_call(args):
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
 
 
+def cmd_view_cameras(args):
+    from arm_agent.view_cameras import run
+
+    window = None
+    if args.window:
+        window = True
+    elif args.no_window:
+        window = False
+    run(host=args.host, port=args.port, window=window)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Piper ArmAgent")
     parser.add_argument("--config", default=None, help="config.yaml 路径")
@@ -83,6 +101,13 @@ def main(argv=None):
     p_call.add_argument("name")
     p_call.add_argument("--args", default="{}", help='JSON 参数，例如 \'{"name":"watch"}\'')
     p_call.set_defaults(func=cmd_call)
+
+    p_view = sub.add_parser("view-cameras", help="浏览器看两路相机和 YOLO 画框")
+    p_view.add_argument("--host", default="0.0.0.0")
+    p_view.add_argument("--port", type=int, default=8765)
+    p_view.add_argument("--window", action="store_true", help="强制开 OpenCV 窗口")
+    p_view.add_argument("--no-window", action="store_true", help="只开浏览器流")
+    p_view.set_defaults(func=cmd_view_cameras)
 
     args = parser.parse_args(argv)
     if not args.cmd:
