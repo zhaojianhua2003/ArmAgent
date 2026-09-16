@@ -25,6 +25,11 @@ ros:
   activation_topic: /activation
   grasp_state_topic: /grasp_flow_state
   service_timeout: 8.0
+  # 腕部 RGB-D，供 VLM 场景检测反投影
+  color_topic: /camera/color/image_raw
+  depth_topic: /camera/depth/image_raw
+  camera_info_topic: /camera/color/camera_info
+  base_frame: robot_base_link
 
 named_poses:
   home: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -114,6 +119,22 @@ llm:
   api_key_env: DEEPSEEK_API_KEY
   temperature: 0.2
   max_tokens: 2048
+
+# 视觉大模型（与对话 llm 分离）。DeepSeek-chat 不看图；检测/抓取规划走 Qwen-VL。
+vision_llm:
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  model: qwen-vl-plus
+  api_key: ""
+  api_key_env: DASHSCOPE_API_KEY
+  temperature: 0.1
+  max_tokens: 2048
+  snapshot_timeout: 5.0
+  max_grasp_attempts: 2
+  # 到达接近点后再拍一张图调 VLM，精修 grasp 再下探合爪
+  refine_at_approach: true
+  refine_settle_s: 0.35
+  refine_max_shift_m: 0.08
+  refine_blend_measured: 0.7
 
 stack:
   kill_script: /home/ap/kill_robot_all.sh

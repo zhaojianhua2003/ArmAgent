@@ -115,7 +115,11 @@ def init_ros(node_name: str = "arm_agent", anonymous: bool = True):
     import rospy
 
     if not rospy.get_node_uri():
-        rospy.init_node(node_name, anonymous=anonymous)
+        # 默认 rospy 会接管 SIGINT，Ctrl+C 只关节点、不抛 KeyboardInterrupt，
+        # Agent 工具循环就会继续跑。交给 cancel.py 处理。
+        rospy.init_node(node_name, anonymous=anonymous, disable_signals=True)
+    from .cancel import install
+    install()
     _ros_ready = True
     return True
 

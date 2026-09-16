@@ -38,10 +38,31 @@ class MockRobot:
         }
 
     def move_joints(self, joints, max_velocity=None, wait=True, timeout=30.0, stop_func=None):
+        from .cancel import requested
+
         target = [float(v) for v in list(joints)[:6]]
-        if stop_func is not None:
+
+        def combined_stop():
+            if requested():
+                return True
+            if stop_func is not None:
+                try:
+                    return bool(stop_func())
+                except Exception:
+                    return False
+            return False
+
+        if stop_func is not None or requested():
             for _ in range(12):
-                if stop_func():
+                if combined_stop():
+                    if requested():
+                        return {
+                            "ok": False,
+                            "error": "cancelled by Ctrl+C",
+                            "interrupted": True,
+                            "cancelled": True,
+                            "joints": list(self.joints),
+                        }
                     return {
                         "ok": True,
                         "message": "motion interrupted for retarget",
@@ -117,25 +138,57 @@ class MockKinematics:
 class MockPerception:
     def __init__(self, cfg):
         self.cfg = cfg
-        self._bottles = [{"class_name": "bottle", "confidence": 0.9, "x": 0.42, "y": 0.05, "z": 0.08, "_wall": time.time()}]
+        now = time.time()
+        self._objects = [
+            {
+                "id": 0,
+                "label": "red mug",
+                "class_name": "red mug",
+                "confidence": 0.9,
+                "x": 0.40,
+                "y": 0.08,
+                "z": 0.09,
+                "bbox_xyxy": [100, 120, 220, 280],
+                "_wall": now,
+            },
+            {
+                "id": 1,
+                "label": "bottle",
+                "class_name": "bottle",
+                "confidence": 0.88,
+                "x": 0.42,
+                "y": 0.05,
+                "z": 0.08,
+                "bbox_xyxy": [300, 140, 380, 320],
+                "_wall": now,
+            },
+        ]
+        self._bottles = [dict(self._objects[1])]
         self._hands = [{"confidence": 0.8, "x": 0.35, "y": -0.15, "z": 0.18}]
+        self._last_snap = {
+            "jpeg_b64": "",
+            "bgr": None,
+            "width": 640,
+            "height": 480,
+            "t": now,
+        }
+
+    def _public(self, o):
+        d = {k: v for k, v in o.items() if k != "_wall"}
+        d["age_s"] = 0.05
+        return d
+
+    def cached_objects(self, max_age=2.0):
+        return [self._public(o) for o in self._objects]
 
     def cached_bottles(self, max_age=2.0):
-        out = []
-        for b in self._bottles:
-            d = {k: v for k, v in b.items() if k != "_wall"}
-            d["age_s"] = 0.05
-            out.append(d)
-        return out
+        return [self._public(b) for b in self._bottles]
 
-    def detect_bottles(self, wait=0.0):
-        return {"ok": True, "count": 1, "bottles": self._bottles, "message": "mock 1 bottle"}
+    def last_snap(self, max_age=5.0):
+        return dict(self._last_snap)
 
-    def detect_hands(self, wait=0.0):
-        return {"ok": True, "count": 1, "hands": self._hands, "hand": self._hands[0], "message": "mock 1 hand"}
-
-    def best_bottle(self):
-        return self._bottles[0]
+    def clear_objects(self):
+        return None
 
     def clear_bottles(self):
         return None
@@ -143,16 +196,50 @@ class MockPerception:
     def clear_hands(self):
         return None
 
+    def match_object(self, query=None, object_id=None, max_age=3.0):
+        from .vlm import match_object
+
+        return match_object(self.cached_objects(), query=query, object_id=object_id)
+
+    def detect_scene(self, wait=0.0):
+        objs = self.cached_objects()
+        return {
+            "ok": True,
+            "count": len(objs),
+            "objects": objs,
+            "message": "mock {} object(s)".format(len(objs)),
+            "image_size": [640, 480],
+        }
+
+    def detect_bottles(self, wait=0.0):
+        bottles = self.cached_bottles()
+        return {
+            "ok": True,
+            "count": len(bottles),
+            "bottles": bottles,
+            "objects": self.cached_objects(),
+            "message": "mock {} bottle(s)".format(len(bottles)),
+            "source": "mock",
+        }
+
+    def detect_hands(self, wait=0.0):
+        return {"ok": True, "count": 1, "hands": self._hands, "hand": self._hands[0], "message": "mock 1 hand"}
+
+    def best_bottle(self):
+        return self._public(self._bottles[0]) if self._bottles else None
+
     def target_hand(self, max_age=None):
         return self._hands[0] if self._hands else None
 
     def closest_bottle(self, ref, min_dist=0.06, max_age=0.0, max_dist=None):
         if not self._bottles:
             return None
-        b = dict(self._bottles[0])
-        b["age_s"] = 0.05
-        b.pop("_wall", None)
-        return b
+        return self._public(self._bottles[0])
+
+    def closest_object(self, ref, max_age=0.0, max_dist=None):
+        if not self._objects:
+            return None
+        return self._public(self._objects[0])
 
 
 class MockStack:

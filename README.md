@@ -25,7 +25,9 @@ ArmAgent/
   arm_agent/
     robot.py               # 硬件：使能 / 运动 / 夹爪
     kinematics.py          # IK / FK / 抓取姿态
-    perception.py          # 瓶子 / 人手
+    perception.py          # 瓶子 / 人手 / VLM 场景
+    camera_snap.py         # 腕部 RGB-D 快照 + 反投影
+    vlm.py                 # Qwen-VL 检测与抓取规划
     skills.py              # 扫视、接近、抓取、递送
     tools.py               # LLM 工具 schema + 分发
     agent.py               # function calling 循环
@@ -93,15 +95,19 @@ runtime.py  ArmRuntime
 
 **夹爪** `open_gripper` `close_gripper` `set_gripper`
 
-**感知 / 技能** `detect_bottles` `detect_hands` `search_bottle` `approach_object` `grasp_object_at` `grasp_detected_bottle` `deliver_to_hand` `handover_to_hand` `grasp_and_handover` `trigger_grasp_flow`
+**感知 / 技能** `detect_scene` `search_objects` `plan_grasp` `grasp_object` `detect_bottles` `detect_hands` `search_bottle` `approach_object` `grasp_object_at` `grasp_detected_bottle` `deliver_to_hand` `handover_to_hand` `grasp_and_handover` `trigger_grasp_flow`
 
 命名姿态：`home` / `watch` / `watch_alt_left` / `watch_alt_right` / `watch_hand`。
 
 LLM 侧约定：
 
-- 找瓶、抓瓶：`search_bottle` 或 `grasp_detected_bottle`（默认会中→左→右扫视）
-- 「把瓶子给我」：必须 `grasp_and_handover`。夹爪半开 ≠ 已经抓住；只有本次会话抓取成功后才允许单独 `handover_to_hand`
+- 抓任意物体：`detect_scene` 看列表 → `grasp_object(query=...)`（Qwen-VL 规划接近/抓取姿态，不再固定径向侧抓）
+- 视野没有目标：`search_objects(query=...)` 扫视观察位
+- 找瓶、抓瓶（兼容）：`search_bottle` / `grasp_detected_bottle` / `grasp_and_handover`（内部已走通用 VLM 抓取）
+- 「把东西/瓶子给我」：已夹着用 `handover_to_hand`，否则 `grasp_and_handover` 或先 `grasp_object` 再递
 - `get_robot_state` 里 `connected=false` 时，全零关节是软件默认值，不是机械臂真在 home
+
+视觉模型与对话模型分离：对话用 `llm`（DeepSeek）；看图用 `vision_llm`（Qwen-VL，需 `DASHSCOPE_API_KEY`）。
 
 完整对照见 [FUNCTIONS.md](FUNCTIONS.md)。
 
@@ -247,11 +253,10 @@ python3 -m arm_agent --mock call grasp_and_handover
 
 
 
-### 3. 真机调工具
-
-底层按上一节启动、确认使能之后：
+### 3. 真机启动代码
 
 ```bash
+一次启动代码
 cd /home/ap/ArmAgent
 conda activate py38
 source /home/ap/robot_ws/setup.bash

@@ -20,6 +20,7 @@ class ArmConfig:
     motion: dict = field(default_factory=dict)
     workspace: dict = field(default_factory=dict)
     llm: dict = field(default_factory=dict)
+    vision_llm: dict = field(default_factory=dict)
     stack: dict = field(default_factory=dict)
     search: dict = field(default_factory=dict)
     handover: dict = field(default_factory=dict)
@@ -45,6 +46,7 @@ def load_config(path: str = None) -> ArmConfig:
         motion=raw.get("motion", {}),
         workspace=raw.get("workspace", {}),
         llm=raw.get("llm", {}),
+        vision_llm=raw.get("vision_llm", {}),
         stack=raw.get("stack", {}),
         search=raw.get("search", {}),
         handover=raw.get("handover", {}),

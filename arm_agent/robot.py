@@ -137,12 +137,21 @@ class Robot:
 
     def _wait_service(self, proxy, name):
         import rospy
+        from .cancel import raise_if_cancelled
 
-        try:
-            rospy.wait_for_service(name, timeout=self._timeout)
-            return True, ""
-        except rospy.ROSException:
-            return False, "service timeout: {}".format(name)
+        deadline = time.time() + self._timeout
+        while True:
+            raise_if_cancelled()
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False, "service timeout: {}".format(name)
+            try:
+                rospy.wait_for_service(name, timeout=min(0.4, remaining))
+                return True, ""
+            except rospy.ROSInterruptException:
+                raise
+            except rospy.ROSException:
+                continue
 
     def enable_arm(self, enable=True):
         ok, err = self._wait_service(self._enable_proxy, self._enable_srv_name)
@@ -194,7 +203,10 @@ class Robot:
         started = time.time()
         msg = age = None
         status = ""
+        from .cancel import raise_if_cancelled
+
         while time.time() < deadline and not rospy.is_shutdown():
+            raise_if_cancelled()
             msg, age, status = self._snapshot_feedback()
             if self._status_means_disconnected(status):
                 break
@@ -267,16 +279,32 @@ class Robot:
         vel = max_velocity
         if vel is None:
             vel = float(self.cfg.motion.get("default_joint_velocity", 0.5))
-        kwargs = {}
-        if stop_func is not None:
-            kwargs["stop_func"] = stop_func
+        from .cancel import requested
+
+        def combined_stop():
+            if requested():
+                return True
+            if stop_func is not None:
+                try:
+                    return bool(stop_func())
+                except Exception:
+                    return False
+            return False
+
         result = self._controller.move_joints(
-            list(joints)[:6], max_velocity=vel, wait=wait, timeout=timeout, **kwargs
+            list(joints)[:6], max_velocity=vel, wait=wait, timeout=timeout, stop_func=combined_stop
         )
         # RobotController: 1 success, 0 fail, 2 stopped (stop_func 打断，用于跟踪重规划)
         if result in (True, 1):
             return _ok("joint motion completed", joints=[float(v) for v in joints[:6]])
         if result == 2:
+            if requested():
+                return _fail(
+                    "cancelled by Ctrl+C",
+                    interrupted=True,
+                    cancelled=True,
+                    joints=[float(v) for v in joints[:6]],
+                )
             return _ok(
                 "motion interrupted for retarget",
                 interrupted=True,

@@ -59,13 +59,18 @@ IK 注意：ikpy 链长度为 9，`joint_angles[1:7]` 才是 6 轴。
 
 ## 4. 感知
 
-| 节点 | 话题 | Agent |
+| 节点 / 模块 | 话题 / API | Agent |
 |---|---|---|
-| `detector_mdepth.py` | `/all_detected_objects` JSON | `detect_bottles` |
+| `detector_mdepth.py` | `/all_detected_objects` JSON | `detect_bottles`（回退） |
+| `camera_snap` + Qwen-VL | 腕部 RGB-D + 视觉 API | `detect_scene` |
+| `vlm.plan_grasp` | 接近/抓取路点 JSON | `plan_grasp` / `grasp_object` |
 | `hand_detector.py` | `/hands_positions` | `detect_hands` |
 | `hand_detector_3.py` | `/hands_positions_3` | 合并进 `detect_hands` |
 
-JSON 字段：`bottles[].position_robot_base_link.{x,y,z}`、`confidence`。
+`detect_scene`：VLM 出 label + 2D bbox，深度中值 + TF 得到 `robot_base_link` xyz。  
+`grasp_object`：VLM 输出 approach/grasp 的 xyz+rpy，IK 执行；不再固定径向侧抓。
+
+JSON 字段（旧 YOLO）：`bottles[].position_robot_base_link.{x,y,z}`、`confidence`。
 
 ## 5. 状态机（可选整段托管）
 

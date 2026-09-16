@@ -6,6 +6,8 @@ import os
 import threading
 import time
 
+from .cancel import requested
+
 JUDGE_PROMPT = """你是 Piper 机械臂抓取过程的运动监督器。根据快照判断当前插值要不要打断。
 坐标系 robot_base_link，单位米。只输出一个 JSON 对象，不要输出坐标，不要输出其它文字。
 
@@ -201,7 +203,7 @@ class MotionLoop:
         return None
 
     def should_interrupt(self):
-        if self._flag.is_set():
+        if requested() or self._flag.is_set():
             return True
         try:
             snap = self._snapshot_fn()
@@ -224,6 +226,8 @@ class MotionLoop:
         interval = float(self._loop_cfg().get("judge_interval_s", 0.8))
         min_drift = float(self._loop_cfg().get("min_drift_m", 0.03))
         while self._running:
+            if requested():
+                break
             try:
                 snap = self._snapshot_fn()
             except Exception:

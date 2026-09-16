@@ -45,7 +45,7 @@ def calculate_approach_position_to_hand(target_pos, distance=0.05, max_x=0.75):
 
 
 def get_grasp_orientation(target_position) -> np.ndarray:
-    """末端朝向目标径向的抓取姿态（planner_flow.get_target_orientation）。"""
+    """末端朝向目标径向的侧抓姿态（planner_flow.get_target_orientation）。"""
     x, y, z = target_position
     dist = (x * x + y * y) ** 0.5
     if dist > 0:
@@ -57,6 +57,39 @@ def get_grasp_orientation(target_position) -> np.ndarray:
         [xn, yn, 0],
         [yn, -xn, 0],
     ]).T
+
+
+def get_topdown_orientation(target_position=None) -> np.ndarray:
+    """顶抓：末端 Z 朝下（-world Z），X 沿径向，便于矮罐/扁平物从上夹。
+
+    列向量为末端坐标系在 base 下的轴向。
+    """
+    if target_position is None:
+        xn, yn = 1.0, 0.0
+    else:
+        x, y = float(target_position[0]), float(target_position[1])
+        dist = (x * x + y * y) ** 0.5
+        if dist > 1e-6:
+            xn, yn = x / dist, y / dist
+        else:
+            xn, yn = 1.0, 0.0
+    # X: 径向水平；Y: 水平切向；Z: 朝下
+    x_axis = np.array([xn, yn, 0.0])
+    z_axis = np.array([0.0, 0.0, -1.0])
+    y_axis = np.cross(z_axis, x_axis)
+    ynrm = np.linalg.norm(y_axis)
+    if ynrm < 1e-6:
+        y_axis = np.array([0.0, 1.0, 0.0])
+    else:
+        y_axis = y_axis / ynrm
+    x_axis = np.cross(y_axis, z_axis)
+    return np.column_stack([x_axis, y_axis, z_axis])
+
+
+def calculate_topdown_approach(target_pos, height=0.12):
+    """顶抓接近点：正上方抬高 height 米。"""
+    x, y, z = target_pos
+    return [float(x), float(y), float(z) + float(height)]
 
 
 def rpy_to_rotation(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -104,27 +137,35 @@ class Kinematics:
         pos_tol: Optional[float] = None,
         rot_tol: Optional[float] = None,
         quick: bool = False,
+        mode: Optional[str] = None,
     ) -> dict:
         target = [float(x), float(y), float(z)]
+        mode = (mode or "").lower().strip()
         if orientation is None:
-            if use_grasp_orientation:
+            if mode in ("top", "topdown", "y_down"):
+                orientation = get_topdown_orientation(orient_xyz or target)
+            elif use_grasp_orientation:
                 orientation = get_grasp_orientation(orient_xyz or target)
             else:
                 orientation = np.eye(3)
 
         if quick:
-            # 跟踪时只从当前关节起步，避免每次扫所有命名姿态
             seeds = []
             if initial_joints is not None:
                 seeds.append(arm_joints_to_chain(initial_joints))
             if not seeds:
                 seeds.append(self.solver.initial_pose)
         else:
-            seeds = [self.solver.initial_pose]  # planner_flow 用零位初值，watch 位当种子容易顶到 j5 限位
+            seeds = [self.solver.initial_pose]
             if initial_joints is not None:
                 seeds.append(arm_joints_to_chain(initial_joints))
             for pose in self.cfg.named_poses.values():
                 seeds.append(arm_joints_to_chain(pose))
+            # 顶抓常需腕部更弯：额外种子把 j5 推到限位附近、肘部抬高
+            if mode in ("top", "topdown", "y_down"):
+                seeds.append(arm_joints_to_chain([0.0, 1.2, -0.8, 0.0, -1.2, 0.0]))
+                seeds.append(arm_joints_to_chain([0.0, 0.9, -0.5, 0.0, 1.2, 0.0]))
+                seeds.append(arm_joints_to_chain([0.0, 1.4, -1.0, 0.0, -1.0, 0.0]))
 
         best = None
         for seed in seeds:
@@ -138,11 +179,36 @@ class Kinematics:
                 "position_error": float(pos_err),
                 "orientation_error": float(rot_err),
                 "target": target,
+                "mode": mode or ("side" if use_grasp_orientation else "custom"),
             }
             if success:
                 return cand
             if best is None or float(pos_err) < best["position_error"]:
                 best = cand
+
+        # 顶抓：完整姿态失败时退到 arm_sovler.solve_ik_y_down（只约束 Y 朝下）
+        if mode in ("top", "topdown", "y_down") and hasattr(self.solver, "solve_ik_y_down"):
+            seed = seeds[0] if seeds else None
+            try:
+                q, success, pos_err, rot_err = self.solver.solve_ik_y_down(
+                    target, initial_pose=seed
+                )
+                cand = {
+                    "ok": bool(success),
+                    "reachable": bool(success),
+                    "joints": chain_to_arm_joints(q),
+                    "position_error": float(pos_err),
+                    "orientation_error": float(rot_err),
+                    "target": target,
+                    "mode": "y_down",
+                    "relaxed_orientation": True,
+                }
+                if success:
+                    return cand
+                if best is None or float(pos_err) < best.get("position_error", 1e9):
+                    best = cand
+            except Exception:
+                pass
 
         if best is not None and pos_tol is not None and rot_tol is not None:
             if best["position_error"] <= float(pos_tol) and best["orientation_error"] <= float(rot_tol):

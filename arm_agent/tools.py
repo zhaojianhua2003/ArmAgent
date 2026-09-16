@@ -190,8 +190,73 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "detect_bottles",
-            "description": "读取最近一次瓶子检测结果（需 detector_mdepth 在运行）。返回 robot_base_link 下 xyz 和置信度。当前视野看不到时不要盲抓，调用 search_bottle 左右扫视。",
+            "description": "兼容旧接口：检测瓶/罐类。通用场景请用 detect_scene。返回 robot_base_link 下 xyz。",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "detect_scene",
+            "description": "拍腕部相机图，用 Qwen-VL 列出视野内所有可抓物体的 label 与 robot_base_link 3D 坐标（深度+TF 反投影）。抓任意物体前先调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_objects",
+            "description": "当前视野找不到目标时，依次到 watch / 左 / 右观察位并用 VLM 检测。query 为物体描述（如红杯子）；空则返回最先看到的物体。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "要找的物体描述，可空",
+                    },
+                    "max_velocity": {"type": "number"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_grasp",
+            "description": "对目标物体用 VLM 规划接近点/抓取点/末端姿态，不运动。调试用；真抓取用 grasp_object。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "物体描述"},
+                    "object_id": {"type": "integer", "description": "detect_scene 返回的 id"},
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "是否重新拍照检测，默认 true",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grasp_object",
+            "description": "通用抓取：VLM 检测 + 规划接近/抓取姿态 + 执行。抓杯子、盒子、工具等任意物体用这个，不要用固定径向侧抓。query 或 object_id 指定目标。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "物体描述，如「红色杯子」"},
+                    "object_id": {"type": "integer", "description": "detect_scene 的物体 id"},
+                    "search": {
+                        "type": "boolean",
+                        "description": "视野没有时是否扫视观察位，默认 true",
+                    },
+                    "max_velocity": {"type": "number"},
+                },
+                "required": [],
+            },
         },
     },
     {
@@ -206,7 +271,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "approach_object",
-            "description": "打开夹爪并运动到目标前方（默认径向后退 0.12m，z 限制在 0.06~0.12）。抓取前的安全接近。",
+            "description": "【已弃用】旧径向侧抓接近。抓物体请用 grasp_object，不要调用本工具。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -223,7 +288,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_object_at",
-            "description": "对给定 xyz 抓取。没夹住不会回 home，会在失败点附近后退、再检测、再夹（最多几次）。",
+            "description": "【已弃用】旧固定侧抓+loop。抓物体必须用 grasp_object(query=...)。若仍调用会自动改走 grasp_object。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -239,7 +304,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "search_bottle",
-            "description": "当前视野找不到瓶子时，依次运动到 watch（中）、watch_alt_left（左）、watch_alt_right（右）观察位并检测。找到则返回瓶子 xyz 和所在姿态；三处都没有则 ok=false。detect_bottles 失败或抓取前看不到目标时用这个，不要盲抓。",
+            "description": "兼容旧接口：扫视找瓶/罐。通用目标请用 search_objects。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -256,7 +321,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_detected_bottle",
-            "description": "检测并抓取瓶子。默认先 search_bottle 扫视。没夹住时在失败点附近重试，不要自己回 home 或重新全桌扫视。抓完要递到手用 grasp_and_handover。",
+            "description": "兼容旧接口：抓瓶/罐（内部走 grasp_object + VLM 规划）。抓任意物体请直接用 grasp_object。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -315,7 +380,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_and_handover",
-            "description": "完整递送：先搜索并抓住瓶子，再放到手上。用户说把瓶子给人/递到手时用这个。",
+            "description": "完整递送：先搜索并抓住物体（默认瓶类），再放到手上。用户说把东西/瓶子给人时用这个。任意物体可先 grasp_object 再 handover_to_hand。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -401,8 +466,13 @@ class ToolDispatcher:
         handler = getattr(self, name, None)
         if handler is None:
             return {"ok": False, "error": "unknown tool: {}".format(name)}
+        from .cancel import Cancelled, raise_if_cancelled
+
+        raise_if_cancelled()
         try:
             return handler(**arguments)
+        except (Cancelled, KeyboardInterrupt):
+            raise
         except TypeError as e:
             return {"ok": False, "error": "bad arguments for {}: {}".format(name, e)}
         except Exception as e:
@@ -476,14 +546,39 @@ class ToolDispatcher:
     def detect_bottles(self):
         return self.rt.perception.detect_bottles()
 
+    def detect_scene(self):
+        return self.rt.perception.detect_scene()
+
+    def search_objects(self, query: str = None, max_velocity: float = None):
+        return self.rt.skills.search_objects(query=query, max_velocity=max_velocity)
+
+    def plan_grasp(self, query: str = None, object_id: int = None, refresh: bool = True):
+        return self.rt.skills.plan_grasp(query=query, object_id=object_id, refresh=refresh)
+
+    def grasp_object(self, query: str = None, object_id: int = None, search: bool = True, max_velocity: float = None):
+        return self.rt.skills.grasp_object(
+            query=query, object_id=object_id, search=search, max_velocity=max_velocity
+        )
+
     def detect_hands(self):
         return self.rt.perception.detect_hands()
 
     def approach_object(self, x, y, z, distance=None):
-        return self.rt.skills.approach_object(x, y, z, distance=distance)
+        return {
+            "ok": False,
+            "error": "approach_object 已弃用（旧径向侧抓）。请改用 grasp_object(query=...)",
+            "deprecated": True,
+        }
 
     def grasp_object_at(self, x, y, z):
-        return self.rt.skills.grasp_object_at(x, y, z)
+        # 旧工具仍被 LLM 误调时，改走通用 VLM 抓取，避免再次进入 loop 侧抓
+        return self.rt.skills.grasp_object(
+            query=None,
+            object_id=None,
+            search=True,
+            max_velocity=None,
+            near_xyz=[float(x), float(y), float(z)],
+        )
 
     def search_bottle(self, max_velocity: float = None):
         return self.rt.skills.search_bottle(max_velocity=max_velocity)

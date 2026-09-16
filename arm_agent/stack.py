@@ -157,11 +157,14 @@ class StackManager:
         }
 
     def _wait_enable_srv(self, seconds=40):
+        from .cancel import raise_if_cancelled, sleep as cancel_sleep
+
         deadline = time.time() + seconds
         while time.time() < deadline:
+            raise_if_cancelled()
             if _service_exists(self.enable_srv, timeout=3):
                 return True
-            time.sleep(1.0)
+            cancel_sleep(1.0)
         return False
 
     def _rebind_robot(self):
@@ -191,7 +194,10 @@ class StackManager:
             "planner_flow",
         ):
             steps.append(_pkill(pat))
-        time.sleep(2.0)
+        from .cancel import raise_if_cancelled, sleep as cancel_sleep
+
+        raise_if_cancelled()
+        cancel_sleep(2.0)
 
         _bash_sourced(
             "stdbuf -oL -eL roslaunch single_arm piper_separated_ctrl.launch",
@@ -214,7 +220,10 @@ class StackManager:
                 os.path.expanduser("~/.ros/arm_agent_detection.log"),
             )
             steps.append("launched start_detection.launch")
-            time.sleep(3.0)
+            from .cancel import raise_if_cancelled, sleep as cancel_sleep
+
+            raise_if_cancelled()
+            cancel_sleep(3.0)
 
         self._rebind_robot()
         enable_result = None

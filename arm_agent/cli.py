@@ -27,15 +27,21 @@ def cmd_list_tools(_args):
 def cmd_chat(args):
     from arm_agent.runtime import create_runtime
     from arm_agent.agent import ArmAgent
+    from arm_agent.cancel import Cancelled, clear, install
 
     try:
         import readline  # noqa: F401  GNU readline：退格按显示列宽，中文 prompt 会让开头删不掉
     except ImportError:
         pass
 
-    rt = create_runtime(config_path=args.config, mock=args.mock)
-    print("Reading robot state and bottle positions...")
-    world = rt.skills.world_snapshot(wait_bottles=2.5)
+    install()
+    try:
+        rt = create_runtime(config_path=args.config, mock=args.mock)
+        print("Reading robot state and bottle positions...")
+        world = rt.skills.world_snapshot(wait_bottles=2.5)
+    except (KeyboardInterrupt, Cancelled):
+        print("\nCancelled.")
+        return
     print("holding_bottle={}  ee_to_bottle_m={}  reason={}".format(
         world.get("holding_bottle"),
         world.get("ee_to_bottle_m"),
@@ -44,7 +50,9 @@ def cmd_chat(args):
     agent = ArmAgent(rt, world=world)
     mode = "MOCK" if args.mock else "REAL"
     print("ArmAgent [{}]. Type a task, quit to exit.".format(mode))
+    print("Ctrl+C cancels the current task; Ctrl+C at the prompt exits.")
     while True:
+        clear()
         try:
             # ASCII prompt：中文「你>」在 readline 里宽度算错，开头几个字符删不掉
             text = input("\n> ").strip()
@@ -57,6 +65,9 @@ def cmd_chat(args):
             break
         try:
             reply = agent.step_user(text)
+        except (KeyboardInterrupt, Cancelled):
+            print("\nCancelled. Ctrl+C again to exit.")
+            continue
         except Exception as e:
             print("\nAgent error: {}".format(e))
             continue
