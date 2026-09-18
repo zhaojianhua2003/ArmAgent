@@ -132,7 +132,8 @@ class MockKinematics:
         }
 
     def clip_grasp_z(self, z):
-        return min(max(float(z), 0.06), 0.12)
+        z_floor = float((self.cfg.workspace or {}).get("z_floor", 0.03))
+        return max(float(z), z_floor)
 
 
 class MockPerception:
@@ -240,6 +241,46 @@ class MockPerception:
         if not self._objects:
             return None
         return self._public(self._objects[0])
+
+    def propose_grasp_part(self, query=None, object_id=None, refresh=True, part_hint=None, wait=None, gripper=None):
+        obj = self.match_object(query=query, object_id=object_id) or self._objects[0]
+        pub = self._public(obj)
+        part = part_hint or "body"
+        gcfg = self.cfg.gripper or {}
+        current = None
+        if isinstance(gripper, dict):
+            current = gripper.get("current_m", gripper.get("gripper"))
+        span = {
+            "current_m": round(float(current if current is not None else gcfg.get("open", 0.069)), 4),
+            "max_m": float(gcfg.get("max", 0.07)),
+            "open_m": float(gcfg.get("open", 0.069)),
+        }
+        span["current_cm"] = round(span["current_m"] * 100.0, 1)
+        span["max_cm"] = round(span["max_m"] * 100.0, 1)
+        span["open_cm"] = round(span["open_m"] * 100.0, 1)
+        span["usable_m"] = round(max(0.01, min(span["max_m"], span["open_m"]) - 0.01), 4)
+        span["usable_cm"] = round(span["usable_m"] * 100.0, 1)
+        return {
+            "ok": True,
+            "found": True,
+            "query": query,
+            "object_id": pub.get("id"),
+            "object_label": pub.get("label"),
+            "part": part,
+            "part_label": "mock " + part,
+            "why": "mock grasp part within gripper {}".format(span["open_cm"]),
+            "bbox_xyxy": pub.get("bbox_xyxy"),
+            "x": pub.get("x"),
+            "y": pub.get("y"),
+            "z": pub.get("z"),
+            "thickness_est_m": 0.04,
+            "fit": "ok",
+            "gripper": span,
+            "reliable": True,
+            "reused_snap": False,
+            "object": pub,
+            "hint": "mock: use these xyz with grasp_object",
+        }
 
 
 class MockStack:

@@ -59,30 +59,126 @@ def get_grasp_orientation(target_position) -> np.ndarray:
     ]).T
 
 
-def get_topdown_orientation(target_position=None) -> np.ndarray:
-    """顶抓：末端 Z 朝下（-world Z），X 沿径向，便于矮罐/扁平物从上夹。
+def get_pitched_side_orientation(target_position, pitch_rad=0.2) -> np.ndarray:
+    """侧抓绕 TCP Z（手指开合轴）微调。
 
-    列向量为末端坐标系在 base 下的轴向。
+    pitch_rad > 0：接近轴 Y 上仰；< 0：接近轴下俯。
+    桌面高度 j5 到位限时，略下俯（约 -0.18）才解得出。
     """
-    if target_position is None:
-        xn, yn = 1.0, 0.0
+    R = get_grasp_orientation(target_position)
+    x_axis, y_axis = R[:, 0], R[:, 1]
+    c = float(np.cos(pitch_rad))
+    s = float(np.sin(pitch_rad))
+    x2 = c * x_axis + s * y_axis
+    y2 = -s * x_axis + c * y_axis
+    x2 = x2 / max(np.linalg.norm(x2), 1e-9)
+    y2 = y2 / max(np.linalg.norm(y2), 1e-9)
+    z2 = np.cross(x2, y2)
+    z2 = z2 / max(np.linalg.norm(z2), 1e-9)
+    y2 = np.cross(z2, x2)
+    y2 = y2 / max(np.linalg.norm(y2), 1e-9)
+    return np.column_stack([x2, y2, z2])
+
+
+def _horizontal_opening_axis(target_position=None, long_axis_xy=None) -> np.ndarray:
+    """夹爪开合方向（TCP Z）：水平，且尽量垂直于躺瓶长轴。"""
+    z_axis = None
+    if long_axis_xy is not None and len(long_axis_xy) >= 2:
+        lx, ly = float(long_axis_xy[0]), float(long_axis_xy[1])
+        ln = (lx * lx + ly * ly) ** 0.5
+        if ln > 1e-6:
+            # 长轴 × 世界Z → XY 平面内的短轴（捏瓶子直径）
+            z_axis = np.array([ly / ln, -lx / ln, 0.0])
+    if z_axis is None:
+        # 默认左右开合（世界 Y）：夹爪横着，不要竖着
+        z_axis = np.array([0.0, 1.0, 0.0])
+    zn = np.linalg.norm(z_axis)
+    if zn < 1e-6:
+        z_axis = np.array([0.0, 1.0, 0.0])
     else:
-        x, y = float(target_position[0]), float(target_position[1])
-        dist = (x * x + y * y) ** 0.5
-        if dist > 1e-6:
-            xn, yn = x / dist, y / dist
-        else:
-            xn, yn = 1.0, 0.0
-    # X: 径向水平；Y: 水平切向；Z: 朝下
-    x_axis = np.array([xn, yn, 0.0])
-    z_axis = np.array([0.0, 0.0, -1.0])
-    y_axis = np.cross(z_axis, x_axis)
+        z_axis = z_axis / zn
+    return z_axis
+
+
+def get_topdown_orientation(
+    target_position=None, yaw_offset=0.0, long_axis_xy=None
+) -> np.ndarray:
+    """躺瓶顶抓：TCP Y 朝下接近（Piper 夹爪接近轴是 Y，不是 Z）。
+
+    侧抓约定：Y=径向水平接近，X=朝下，Z=切向=手指开合。
+    顶抓把 Y 转到朝下，Z 保持水平，夹爪横着从上面捏，避免竖着夹。
+    yaw_offset 绕接近轴（Y）转，换手指开合方向。
+    """
+    y_axis = np.array([0.0, 0.0, -1.0])
+    z_axis = _horizontal_opening_axis(target_position, long_axis_xy)
+    x_axis = np.cross(y_axis, z_axis)
+    xnrm = np.linalg.norm(x_axis)
+    if xnrm < 1e-6:
+        z_axis = np.array([1.0, 0.0, 0.0])
+        x_axis = np.cross(y_axis, z_axis)
+        xnrm = np.linalg.norm(x_axis)
+    x_axis = x_axis / xnrm
+    z_axis = np.cross(x_axis, y_axis)
+    z_axis = z_axis / max(np.linalg.norm(z_axis), 1e-9)
+    if abs(float(yaw_offset or 0.0)) > 1e-6:
+        c = float(np.cos(yaw_offset))
+        s = float(np.sin(yaw_offset))
+        x2 = c * x_axis + s * z_axis
+        z2 = -s * x_axis + c * z_axis
+        x_axis, z_axis = x2, z2
+    return np.column_stack([x_axis, y_axis, z_axis])
+
+
+def get_pitched_topdown_orientation(
+    target_position, tilt_rad=0.45, long_axis_xy=None, yaw_offset=0.0
+) -> np.ndarray:
+    """近顶抓：TCP Y 相对竖直向基座倾斜，手指仍水平开合。"""
+    x, y = float(target_position[0]), float(target_position[1])
+    dist = (x * x + y * y) ** 0.5
+    if dist > 1e-6:
+        xn, yn = x / dist, y / dist
+    else:
+        xn, yn = 1.0, 0.0
+    tilt = float(tilt_rad)
+    y_axis = np.array([-np.sin(tilt) * xn, -np.sin(tilt) * yn, -np.cos(tilt)])
     ynrm = np.linalg.norm(y_axis)
     if ynrm < 1e-6:
-        y_axis = np.array([0.0, 1.0, 0.0])
-    else:
-        y_axis = y_axis / ynrm
-    x_axis = np.cross(y_axis, z_axis)
+        return get_topdown_orientation(
+            target_position, yaw_offset=yaw_offset, long_axis_xy=long_axis_xy
+        )
+    y_axis = y_axis / ynrm
+    candidates = [
+        _horizontal_opening_axis(target_position, long_axis_xy),
+        np.array([yn, -xn, 0.0]),
+        np.array([0.0, 1.0, 0.0]),
+        np.array([1.0, 0.0, 0.0]),
+    ]
+    best = None
+    for z_try in candidates:
+        x_try = np.cross(y_axis, z_try)
+        n = np.linalg.norm(x_try)
+        if n < 1e-6:
+            continue
+        x_try = x_try / n
+        z_fin = np.cross(x_try, y_axis)
+        zn = np.linalg.norm(z_fin)
+        if zn < 1e-6:
+            continue
+        z_fin = z_fin / zn
+        score = abs(float(z_fin[2]))  # 手指尽量水平
+        if best is None or score < best[0]:
+            best = (score, x_try, z_fin)
+    if best is None:
+        return get_topdown_orientation(
+            target_position, yaw_offset=yaw_offset, long_axis_xy=long_axis_xy
+        )
+    x_axis, z_axis = best[1], best[2]
+    if abs(float(yaw_offset or 0.0)) > 1e-6:
+        c = float(np.cos(yaw_offset))
+        s = float(np.sin(yaw_offset))
+        x2 = c * x_axis + s * z_axis
+        z2 = -s * x_axis + c * z_axis
+        x_axis, z_axis = x2, z2
     return np.column_stack([x_axis, y_axis, z_axis])
 
 
@@ -90,6 +186,25 @@ def calculate_topdown_approach(target_pos, height=0.12):
     """顶抓接近点：正上方抬高 height 米。"""
     x, y, z = target_pos
     return [float(x), float(y), float(z) + float(height)]
+
+
+def offset_surface_to_axis(target_pos, radius=0.03):
+    """表面点沿基座 XY 径向外推 radius，近似圆柱轴线。"""
+    x, y, z = float(target_pos[0]), float(target_pos[1]), float(target_pos[2])
+    xy = (x * x + y * y) ** 0.5
+    if xy < 1e-6 or radius <= 0:
+        return [x, y, z]
+    scale = (xy + float(radius)) / xy
+    return [scale * x, scale * y, z]
+
+
+def calculate_mode_approach(target_pos, mode="side", distance=0.12):
+    """按抓取方式生成接近点：顶抓抬高，侧抓沿径向后退。不缩短 distance。"""
+    if (mode or "").lower() in ("top", "topdown", "y_down"):
+        return calculate_topdown_approach(target_pos, height=distance)
+    pos = calculate_approach_position(target_pos, distance=distance)
+    pos[2] = float(target_pos[2])
+    return pos
 
 
 def rpy_to_rotation(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -124,6 +239,18 @@ class Kinematics:
             raise FileNotFoundError("URDF not found: {}".format(cfg.urdf))
         self.cfg = cfg
         self.solver = PiperIKSolver(cfg.urdf)
+        motion = cfg.motion or {}
+        self.solver.set_tolerances(
+            float(motion.get("ik_pos_tol", 0.005)),
+            float(motion.get("ik_rot_tol", 0.25)),
+        )
+
+    def _ik_tolerances(self, pos_tol, rot_tol):
+        motion = self.cfg.motion or {}
+        return (
+            float(pos_tol if pos_tol is not None else motion.get("ik_pos_tol", 0.005)),
+            float(rot_tol if rot_tol is not None else motion.get("ik_rot_tol", 0.25)),
+        )
 
     def solve_ik(
         self,
@@ -138,16 +265,24 @@ class Kinematics:
         rot_tol: Optional[float] = None,
         quick: bool = False,
         mode: Optional[str] = None,
+        long_axis_xy: Optional[Sequence[float]] = None,
     ) -> dict:
         target = [float(x), float(y), float(z)]
         mode = (mode or "").lower().strip()
         if orientation is None:
             if mode in ("top", "topdown", "y_down"):
-                orientation = get_topdown_orientation(orient_xyz or target)
+                orientation = get_topdown_orientation(
+                    orient_xyz or target, long_axis_xy=long_axis_xy
+                )
             elif use_grasp_orientation:
                 orientation = get_grasp_orientation(orient_xyz or target)
             else:
                 orientation = np.eye(3)
+
+        pos_tol, rot_tol = self._ik_tolerances(pos_tol, rot_tol)
+        old_pos = self.solver.position_tolerance
+        old_rot = self.solver.orientation_tolerance
+        self.solver.set_tolerances(pos_tol, rot_tol)
 
         if quick:
             seeds = []
@@ -161,37 +296,25 @@ class Kinematics:
                 seeds.append(arm_joints_to_chain(initial_joints))
             for pose in self.cfg.named_poses.values():
                 seeds.append(arm_joints_to_chain(pose))
-            # 顶抓常需腕部更弯：额外种子把 j5 推到限位附近、肘部抬高
-            if mode in ("top", "topdown", "y_down"):
+            if mode in ("top", "topdown"):
                 seeds.append(arm_joints_to_chain([0.0, 1.2, -0.8, 0.0, -1.2, 0.0]))
+                seeds.append(arm_joints_to_chain([0.0, 1.1, -0.4, 1.57, -1.0, 0.0]))
+                seeds.append(arm_joints_to_chain([0.0, 1.1, -0.4, -1.57, -1.0, 0.0]))
+                seeds.append(arm_joints_to_chain([0.0, 1.4, -0.9, 1.57, -0.9, 0.0]))
                 seeds.append(arm_joints_to_chain([0.0, 0.9, -0.5, 0.0, 1.2, 0.0]))
                 seeds.append(arm_joints_to_chain([0.0, 1.4, -1.0, 0.0, -1.0, 0.0]))
+            else:
+                # 桌面侧抓：肘部收、腕部位于 j5 下限附近
+                seeds.append(arm_joints_to_chain([0.0, 2.05, -0.55, 0.0, -1.22, 0.0]))
+                seeds.append(arm_joints_to_chain([0.0, 1.7, -0.35, 0.0, -1.22, 0.0]))
+                seeds.append(arm_joints_to_chain([0.15, 2.05, -0.55, 0.0, -1.22, 0.0]))
+                seeds.append(arm_joints_to_chain([-0.15, 2.05, -0.55, 0.0, -1.22, 0.0]))
 
         best = None
-        for seed in seeds:
-            q, success, pos_err, rot_err = self.solver.solve_ik(
-                target, np.array(orientation), initial_pose=seed
-            )
-            cand = {
-                "ok": bool(success),
-                "reachable": bool(success),
-                "joints": chain_to_arm_joints(q),
-                "position_error": float(pos_err),
-                "orientation_error": float(rot_err),
-                "target": target,
-                "mode": mode or ("side" if use_grasp_orientation else "custom"),
-            }
-            if success:
-                return cand
-            if best is None or float(pos_err) < best["position_error"]:
-                best = cand
-
-        # 顶抓：完整姿态失败时退到 arm_sovler.solve_ik_y_down（只约束 Y 朝下）
-        if mode in ("top", "topdown", "y_down") and hasattr(self.solver, "solve_ik_y_down"):
-            seed = seeds[0] if seeds else None
-            try:
-                q, success, pos_err, rot_err = self.solver.solve_ik_y_down(
-                    target, initial_pose=seed
+        try:
+            for seed in seeds:
+                q, success, pos_err, rot_err = self.solver.solve_ik(
+                    target, np.array(orientation), initial_pose=seed
                 )
                 cand = {
                     "ok": bool(success),
@@ -200,22 +323,17 @@ class Kinematics:
                     "position_error": float(pos_err),
                     "orientation_error": float(rot_err),
                     "target": target,
-                    "mode": "y_down",
-                    "relaxed_orientation": True,
+                    "mode": mode or ("side" if use_grasp_orientation else "custom"),
+                    "pos_tol": pos_tol,
+                    "rot_tol": rot_tol,
                 }
                 if success:
                     return cand
-                if best is None or float(pos_err) < best.get("position_error", 1e9):
+                if best is None or float(pos_err) < best["position_error"]:
                     best = cand
-            except Exception:
-                pass
+        finally:
+            self.solver.set_tolerances(old_pos, old_rot)
 
-        if best is not None and pos_tol is not None and rot_tol is not None:
-            if best["position_error"] <= float(pos_tol) and best["orientation_error"] <= float(rot_tol):
-                best["ok"] = True
-                best["reachable"] = True
-                best["relaxed"] = True
-                return best
         return best or {
             "ok": False,
             "reachable": False,
@@ -236,9 +354,9 @@ class Kinematics:
         }
 
     def clip_grasp_z(self, z: float) -> float:
-        z_min = float(self.cfg.motion.get("z_min", 0.06))
-        z_max = float(self.cfg.motion.get("z_max", 0.12))
-        return min(max(float(z), z_min), z_max)
+        """不再把抓取高度夹到 6–12 cm，只保证不低于工作空间地板。"""
+        z_floor = float((self.cfg.workspace or {}).get("z_floor", 0.03))
+        return max(float(z), z_floor)
 
 
 def os_path_exists(p):

@@ -28,6 +28,7 @@ ros:
   # 腕部 RGB-D，供 VLM 场景检测反投影
   color_topic: /camera/color/image_raw
   depth_topic: /camera/depth/image_raw
+  aligned_depth_topic: /camera/aligned_depth_to_color/image_raw
   camera_info_topic: /camera/color/camera_info
   base_frame: robot_base_link
 
@@ -55,8 +56,16 @@ motion:
   default_linear_velocity: 0.1
   approach_distance: 0.12
   grasp_distance: 0.02
-  z_min: 0.06
-  z_max: 0.12
+  object_radius_m: 0.03
+  short_z_m: 0.11
+  short_height_m: 0.14
+  ik_pos_tol: 0.005
+  # graspflow 原版 orientation_tolerance=0.25。桌面侧抓 j5 到位限后仍有 ~0.17rad 朝向差。
+  ik_rot_tol: 0.25
+  grasp_pos_tol: 0.003
+  grasp_rot_tol: 0.22
+  cartesian_step_m: 0.025
+  cartesian_joint_velocity: 0.15
 
 workspace:
   # robot_base_link，单位米；超出会拒绝运动
@@ -72,8 +81,8 @@ search:
   settle_s: 0.4
 
 loop:
-  # 抓取接近时把 commanded / actual 交给监督 LLM，打断后对同一瓶重下发
-  enabled: true
+  # 旧监督 loop 已停用；抓取走几何路点 + 接近位重测 3D
+  enabled: false
   use_llm: true
   judge_interval_s: 0.8
   llm_timeout_s: 2.0
@@ -130,11 +139,10 @@ vision_llm:
   max_tokens: 2048
   snapshot_timeout: 5.0
   max_grasp_attempts: 2
-  # 到达接近点后再拍一张图调 VLM，精修 grasp 再下探合爪
+  # 到达接近点后再测一次 3D，只更新 xyz，不用 VLM 坐标
   refine_at_approach: true
   refine_settle_s: 0.35
   refine_max_shift_m: 0.08
-  refine_blend_measured: 0.7
 
 stack:
   kill_script: /home/ap/kill_robot_all.sh

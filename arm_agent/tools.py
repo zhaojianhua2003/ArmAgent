@@ -22,7 +22,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "get_robot_state",
-            "description": "读取机械臂状态，并附带程序计算的 holding_bottle：比较末端 ee_xyz 与瓶子 bottle_xyz（ee_to_bottle_m）。>=0.20m 是桌上没夹着，<=0.12m 是夹着。不要自己根据 gripper 开度判断。",
+            "description": "读取机械臂状态。holding_bottle 以末端到瓶子 3D 距离为准：>=0.20m 在桌上没夹着，<=0.12m 才是夹着。仅夹爪开度卡住（open_stalled）不算夹着。用户说没夹着时以用户为准。",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -121,16 +121,20 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "solve_ik",
-            "description": "只求解 IK，不运动。输入 robot_base_link 下 xyz（米）。默认使用抓取姿态（末端朝向目标径向）。返回 reachable 和 joints。",
+            "description": "只求解 IK，不运动。抓取请用 grasp_object，不要用本工具拼姿态。mode=topdown 顶抓，side 侧抓；也可给 rpy。只给 roll/pitch 不给 yaw 时不会再偷偷改成侧抓。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "x": {"type": "number", "description": "米"},
                     "y": {"type": "number", "description": "米"},
                     "z": {"type": "number", "description": "米"},
-                    "roll": {"type": "number", "description": "可选，末端 roll 弧度；不填则用抓取姿态"},
+                    "mode": {
+                        "type": "string",
+                        "description": "topdown 或 side。躺瓶/矮罐用 topdown。",
+                    },
+                    "roll": {"type": "number", "description": "可选末端 roll 弧度"},
                     "pitch": {"type": "number", "description": "可选 pitch"},
-                    "yaw": {"type": "number", "description": "可选 yaw"},
+                    "yaw": {"type": "number", "description": "可选 yaw，缺省当 0"},
                 },
                 "required": ["x", "y", "z"],
             },
@@ -140,13 +144,17 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "move_cartesian",
-            "description": "笛卡尔点到点：IK + 关节插值运动到 robot_base_link 下的 xyz。默认抓取姿态。工作空间大致 xy 0.15~0.70m、z 0.03~0.45m。",
+            "description": "笛卡尔点到点，仅调试用。抓瓶子必须 grasp_object，禁止用本工具拼接近/下探。躺瓶/矮罐传 mode=topdown。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "x": {"type": "number"},
                     "y": {"type": "number"},
                     "z": {"type": "number"},
+                    "mode": {
+                        "type": "string",
+                        "description": "topdown 或 side。不填时：roll≈π 且 pitch≈0 按顶抓；否则默认 side。抓瓶不要用本工具。",
+                    },
                     "roll": {"type": "number"},
                     "pitch": {"type": "number"},
                     "yaw": {"type": "number"},
@@ -198,8 +206,58 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "detect_scene",
-            "description": "拍腕部相机图，用 Qwen-VL 列出视野内所有可抓物体的 label 与 robot_base_link 3D 坐标（深度+TF 反投影）。抓任意物体前先调用。",
+            "description": "拍腕部相机：VLM 给整物 label + bbox，深度+TF 给 robot_base_link xyz。不含抓取部位。抓东西必须先 propose_grasp_part 拿到要夹的那一块，再 grasp_object。",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_vlm",
+            "description": "对腕部画面提问，只问视觉事实。没抓住时 refresh=true 问物体在画面/相对夹爪的哪里。禁止问该 side 还是 topdown。抓哪里请用 propose_grasp_part，不要用本工具编造坐标。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "视觉问题，如：瓶子在画面哪？相对夹爪偏左还是偏右？还在不在视野里？",
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "true 则重新拍照；默认 false 沿用上一张图",
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_grasp_part",
+            "description": "用户要抓东西时必须先调用。把当前夹爪开度告诉 VLM，由它判断夹哪里才能夹住，返回该部位 bbox_xyxy 和 robot_base_link 的 x,y,z。不要自己编坐标。再用这些 xyz 调用 grasp_object。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "要抓的物体，如「灰色毛绒小马」",
+                    },
+                    "object_id": {
+                        "type": "integer",
+                        "description": "可选，detect_scene 返回的整物 id",
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "true 重新拍照，默认 true",
+                    },
+                    "part_hint": {
+                        "type": "string",
+                        "description": "重试时保持同一部位，如 body/torso/handle",
+                    },
+                },
+                "required": ["query"],
+            },
         },
     },
     {
@@ -224,12 +282,20 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "plan_grasp",
-            "description": "对目标物体用 VLM 规划接近点/抓取点/末端姿态，不运动。调试用；真抓取用 grasp_object。",
+            "description": "只规划不运动。用检测 3D + 你给的 mode 生成接近/抓取点。mode 由你根据 label 决定，不要问 VLM 该怎么抓。真抓取用 grasp_object。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "物体描述"},
                     "object_id": {"type": "integer", "description": "detect_scene 返回的 id"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["side", "topdown"],
+                        "description": "side 侧抓，topdown 顶抓。由你根据 label 填写，不要问 VLM。",
+                    },
+                    "x": {"type": "number", "description": "可选抓点 x，默认用检测值"},
+                    "y": {"type": "number"},
+                    "z": {"type": "number"},
                     "refresh": {
                         "type": "boolean",
                         "description": "是否重新拍照检测，默认 true",
@@ -243,12 +309,20 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_object",
-            "description": "通用抓取：VLM 检测 + 规划接近/抓取姿态 + 执行。抓杯子、盒子、工具等任意物体用这个，不要用固定径向侧抓。query 或 object_id 指定目标。",
+            "description": "执行抓取。先 propose_grasp_part 拿到部位 xyz，再按姿态传 mode（竖直 side，躺倒/扁平 topdown），并把 part 的 x,y,z 传入。禁止自己编坐标，禁止换成另一种抓法，禁止自己拼笛卡尔。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "物体描述，如「红色杯子」"},
                     "object_id": {"type": "integer", "description": "detect_scene 的物体 id"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["side", "topdown"],
+                        "description": "side=侧面横夹（直立瓶），topdown=从上往下（躺瓶/扁平）",
+                    },
+                    "x": {"type": "number", "description": "抓取部位 x，必须用来自 propose_grasp_part 的值"},
+                    "y": {"type": "number", "description": "抓取部位 y"},
+                    "z": {"type": "number", "description": "抓取部位 z"},
                     "search": {
                         "type": "boolean",
                         "description": "视野没有时是否扫视观察位，默认 true",
@@ -512,22 +586,60 @@ class ToolDispatcher:
     def move_joints(self, joints, max_velocity: float = None):
         return self.rt.robot.move_joints(joints, max_velocity=max_velocity)
 
-    def solve_ik(self, x, y, z, roll=None, pitch=None, yaw=None):
-        from .kinematics import rpy_to_rotation
+    def solve_ik(self, x, y, z, roll=None, pitch=None, yaw=None, mode=None):
+        from .kinematics import (
+            rpy_to_rotation,
+            get_topdown_orientation,
+            get_grasp_orientation,
+        )
+        import math
 
         state = self.rt.robot.get_state()
         initial = state.get("joints") if state.get("ok") else None
-        ori = None
-        use_grasp = True
-        if roll is not None and pitch is not None and yaw is not None:
-            ori = rpy_to_rotation(roll, pitch, yaw)
-            use_grasp = False
+        mode = (mode or "").lower().strip()
+        if mode == "top":
+            mode = "topdown"
+        rpy_given = roll is not None or pitch is not None or yaw is not None
+        if not mode and rpy_given:
+            r = 0.0 if roll is None else float(roll)
+            p = 0.0 if pitch is None else float(pitch)
+            # 常见顶抓写法 roll≈±π、pitch≈0；缺 yaw 时旧逻辑会误用侧抓
+            if abs(abs(r) - math.pi) < 0.45 and abs(p) < 0.45:
+                mode = "topdown"
+            else:
+                mode = "custom"
+
+        xyz = [float(x), float(y), float(z)]
+        if mode == "topdown":
+            ori = get_topdown_orientation(xyz)
+            return self.rt.kinematics.solve_ik(
+                x, y, z,
+                orientation=ori,
+                initial_joints=initial,
+                use_grasp_orientation=False,
+                mode="topdown",
+            )
+        if mode == "custom" or (rpy_given and mode not in ("side", "topdown")):
+            ori = rpy_to_rotation(
+                0.0 if roll is None else float(roll),
+                0.0 if pitch is None else float(pitch),
+                0.0 if yaw is None else float(yaw),
+            )
+            return self.rt.kinematics.solve_ik(
+                x, y, z,
+                orientation=ori,
+                initial_joints=initial,
+                use_grasp_orientation=False,
+            )
         return self.rt.kinematics.solve_ik(
-            x, y, z, orientation=ori, initial_joints=initial, use_grasp_orientation=use_grasp
+            x, y, z,
+            initial_joints=initial,
+            use_grasp_orientation=True,
+            mode="side",
         )
 
-    def move_cartesian(self, x, y, z, roll=None, pitch=None, yaw=None, max_velocity=None):
-        ik = self.solve_ik(x, y, z, roll=roll, pitch=pitch, yaw=yaw)
+    def move_cartesian(self, x, y, z, roll=None, pitch=None, yaw=None, max_velocity=None, mode=None):
+        ik = self.solve_ik(x, y, z, roll=roll, pitch=pitch, yaw=yaw, mode=mode)
         if not ik.get("reachable"):
             return {"ok": False, "error": "IK unreachable", "ik": ik}
         moved = self.rt.robot.move_joints(ik["joints"], max_velocity=max_velocity)
@@ -549,15 +661,83 @@ class ToolDispatcher:
     def detect_scene(self):
         return self.rt.perception.detect_scene()
 
+    def ask_vlm(self, question: str, refresh: bool = False):
+        context = None
+        try:
+            state = self.rt.robot.get_state()
+            est = self.rt.skills.estimate_holding(state)
+            context = {
+                "ee_xyz": est.get("ee_xyz"),
+                "gripper": est.get("gripper"),
+                "gripper_cmd": est.get("gripper_cmd"),
+                "ee_to_bottle_m": est.get("ee_to_bottle_m"),
+                "bottle_xyz": est.get("bottle_xyz"),
+            }
+        except Exception:
+            context = None
+        return self.rt.perception.ask_vlm(
+            question=question, refresh=refresh, context=context,
+        )
+
+    def propose_grasp_part(
+        self,
+        query: str,
+        object_id: int = None,
+        refresh: bool = True,
+        part_hint: str = None,
+    ):
+        gripper = None
+        try:
+            state = self.rt.robot.get_state()
+            if state.get("ok") and state.get("gripper") is not None:
+                gripper = {"current_m": float(state["gripper"])}
+        except Exception:
+            gripper = None
+        return self.rt.perception.propose_grasp_part(
+            query=query,
+            object_id=object_id,
+            refresh=refresh,
+            part_hint=part_hint,
+            gripper=gripper,
+        )
+
     def search_objects(self, query: str = None, max_velocity: float = None):
         return self.rt.skills.search_objects(query=query, max_velocity=max_velocity)
 
-    def plan_grasp(self, query: str = None, object_id: int = None, refresh: bool = True):
-        return self.rt.skills.plan_grasp(query=query, object_id=object_id, refresh=refresh)
+    def plan_grasp(
+        self,
+        query: str = None,
+        object_id: int = None,
+        refresh: bool = True,
+        mode: str = None,
+        x: float = None,
+        y: float = None,
+        z: float = None,
+    ):
+        return self.rt.skills.plan_grasp(
+            query=query, object_id=object_id, refresh=refresh, mode=mode, x=x, y=y, z=z,
+        )
 
-    def grasp_object(self, query: str = None, object_id: int = None, search: bool = True, max_velocity: float = None):
+    def grasp_object(
+        self,
+        query: str = None,
+        object_id: int = None,
+        search: bool = True,
+        max_velocity: float = None,
+        mode: str = None,
+        x: float = None,
+        y: float = None,
+        z: float = None,
+    ):
         return self.rt.skills.grasp_object(
-            query=query, object_id=object_id, search=search, max_velocity=max_velocity
+            query=query,
+            object_id=object_id,
+            search=search,
+            max_velocity=max_velocity,
+            mode=mode,
+            x=x,
+            y=y,
+            z=z,
         )
 
     def detect_hands(self):

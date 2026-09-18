@@ -24,6 +24,7 @@ class Perception:
         self._objects = []  # VLM scene objects with 3D
         self._objects_wall = 0.0
         self._last_snap = None
+        self._last_grasp_part = None
         self._hands = []
         self._hands_wall = 0.0
         self._hands_by_source = {}  # source -> (wall_time, hands)
@@ -174,67 +175,15 @@ class Perception:
 
         objects = []
         skipped = []
-        ws = self.cfg.workspace or {}
-        z_floor = float(ws.get("z_floor", 0.03))
-        z_ceil = float(ws.get("z_ceil", 0.45))
-        xy_min = float(ws.get("xy_min", 0.15))
-        xy_max = float(ws.get("xy_max", 0.70))
         for i, raw in enumerate(det.get("objects") or []):
             raise_if_cancelled()
-            up = cam.unproject_bbox(snap, raw["bbox_xyxy"])
-            if not up or "error" in (up or {}):
-                skipped.append({
-                    "label": raw.get("label"),
-                    "bbox_xyxy": raw.get("bbox_xyxy"),
-                    "reason": (up or {}).get("error") or "no valid depth",
-                })
+            obj, skip = self._unproject_bbox_to_object(
+                cam, snap, raw["bbox_xyxy"], raw.get("label", "object"),
+                extra={"confidence": float(raw.get("confidence", 0.8))},
+            )
+            if skip:
+                skipped.append(skip)
                 continue
-            zx, zy, zz = float(up["x"]), float(up["y"]), float(up["z"])
-            clipped = bool(up.get("clipped"))
-            clipped_top = bool(up.get("clipped_top"))
-            # 桌面物体 z 略低于地板：常见于贴顶裁切/采到桌面，抬到工作空间内并标记不可靠
-            z_repaired = False
-            if zz < z_floor:
-                if clipped_top or zz > z_floor - 0.08:
-                    zz = max(z_floor + 0.02, min(0.10, z_floor + 0.05))
-                    z_repaired = True
-                else:
-                    skipped.append({
-                        "label": raw.get("label"),
-                        "bbox_xyxy": raw.get("bbox_xyxy"),
-                        "reason": "z={:.3f} below floor {:.3f}".format(float(up["z"]), z_floor),
-                        "xyz": [zx, zy, float(up["z"])],
-                    })
-                    continue
-            if zz > z_ceil:
-                skipped.append({
-                    "label": raw.get("label"),
-                    "bbox_xyxy": raw.get("bbox_xyxy"),
-                    "reason": "z={:.3f} above ceil".format(zz),
-                })
-                continue
-            xy = (zx * zx + zy * zy) ** 0.5
-            reliable = (not clipped_top) and (not z_repaired) and (xy_min <= xy <= xy_max)
-            obj = {
-                "id": i,
-                "label": raw.get("label", "object"),
-                "class_name": raw.get("label", "object"),
-                "confidence": float(raw.get("confidence", 0.8)),
-                "x": zx,
-                "y": zy,
-                "z": zz,
-                "bbox_xyxy": list(up["bbox_xyxy"]),
-                "median_depth": up.get("median_depth"),
-                "clipped": clipped,
-                "clipped_top": clipped_top,
-                "z_repaired": z_repaired,
-                "reliable": reliable,
-                "view_hint": (
-                    "bbox clipped at image top; move to another watch pose before grasping"
-                    if clipped_top else None
-                ),
-                "_wall": time.time(),
-            }
             objects.append(obj)
 
         for i, obj in enumerate(objects):
@@ -243,20 +192,14 @@ class Perception:
         with self._lock:
             self._objects = objects
             self._objects_wall = time.time()
-            self._last_snap = {
-                "jpeg_b64": snap["jpeg_b64"],
-                "bgr": snap.get("bgr"),
-                "width": snap["width"],
-                "height": snap["height"],
-                "t": time.time(),
-            }
             self._bottles = [
                 dict(o, class_name=o.get("label", "bottle"))
                 for o in objects
                 if self._is_bottle_like(o.get("label") or "")
             ]
+        self._store_snap(snap)
 
-        public = [self._public_object(o) for o in objects]
+        public = [self._llm_scene_object(o) for o in objects]
         msg = "detected {} object(s)".format(len(public))
         if skipped:
             msg += ", skipped {} without 3D".format(len(skipped))
@@ -274,6 +217,253 @@ class Perception:
     def _is_bottle_like(label: str) -> bool:
         low = (label or "").lower()
         return any(k in low for k in BOTTLE_LIKE)
+
+    def _unproject_bbox_to_object(self, cam, snap, bbox_xyxy, label, extra=None):
+        """bbox → robot_base_link 物体字典。失败时返回 (None, skip_info)。"""
+        ws = self.cfg.workspace or {}
+        z_floor = float(ws.get("z_floor", 0.03))
+        z_ceil = float(ws.get("z_ceil", 0.45))
+        xy_min = float(ws.get("xy_min", 0.15))
+        xy_max = float(ws.get("xy_max", 0.70))
+        up = cam.unproject_bbox(snap, bbox_xyxy)
+        if not up or "error" in (up or {}):
+            return None, {
+                "label": label,
+                "bbox_xyxy": list(bbox_xyxy) if bbox_xyxy else None,
+                "reason": (up or {}).get("error") or "no valid depth",
+            }
+        zx, zy, zz = float(up["x"]), float(up["y"]), float(up["z"])
+        z_raw = zz
+        clipped = bool(up.get("clipped"))
+        clipped_top = bool(up.get("clipped_top"))
+        z_repaired = False
+        if zz < z_floor:
+            if clipped_top or zz > z_floor - 0.08:
+                zz = max(z_floor + 0.02, min(0.10, z_floor + 0.05))
+                z_repaired = True
+            else:
+                return None, {
+                    "label": label,
+                    "bbox_xyxy": list(up["bbox_xyxy"]),
+                    "reason": "z={:.3f} below floor {:.3f}".format(float(up["z"]), z_floor),
+                    "xyz": [zx, zy, float(up["z"])],
+                }
+        if zz > z_ceil:
+            return None, {
+                "label": label,
+                "bbox_xyxy": list(up["bbox_xyxy"]),
+                "reason": "z={:.3f} above ceil".format(zz),
+            }
+        xy = (zx * zx + zy * zy) ** 0.5
+        obj = {
+            "label": label,
+            "class_name": label,
+            "confidence": 0.8,
+            "x": zx,
+            "y": zy,
+            "z": zz,
+            "z_raw": round(z_raw, 4),
+            "bbox_xyxy": list(up["bbox_xyxy"]),
+            "median_depth": up.get("median_depth"),
+            "approx_height_m": up.get("approx_height_m"),
+            "camera_xyz": up.get("camera_xyz"),
+            "clipped": clipped,
+            "clipped_top": clipped_top,
+            "z_repaired": z_repaired,
+            "reliable": xy_min <= xy <= xy_max,
+            "long_axis_xy": up.get("long_axis_xy"),
+            "view_hint": None,
+            "_wall": time.time(),
+        }
+        if extra:
+            obj.update(extra)
+        return obj, None
+
+    def gripper_span(self, gripper=None):
+        """夹爪开度（米）：当前 / 全开 / 抓取张度 / 可用厚度上限。"""
+        gcfg = self.cfg.gripper or {}
+        max_m = float(gcfg.get("max", 0.07))
+        open_m = float(gcfg.get("open", 0.069))
+        current = None
+        if isinstance(gripper, dict):
+            if gripper.get("max_m") is not None:
+                max_m = float(gripper["max_m"])
+            if gripper.get("open_m") is not None:
+                open_m = float(gripper["open_m"])
+            current = gripper.get("current_m", gripper.get("gripper"))
+        elif gripper is not None:
+            current = gripper
+        if current is None:
+            current = open_m
+        current = float(current)
+        usable = max(0.01, min(max_m, open_m) - 0.01)
+        return {
+            "current_m": round(current, 4),
+            "current_cm": round(current * 100.0, 1),
+            "max_m": round(max_m, 4),
+            "max_cm": round(max_m * 100.0, 1),
+            "open_m": round(open_m, 4),
+            "open_cm": round(open_m * 100.0, 1),
+            "usable_m": round(usable, 4),
+            "usable_cm": round(usable * 100.0, 1),
+        }
+
+    def _get_wrist_snap(self, refresh=False, wait=None):
+        vcfg = self.cfg.vision_llm or {}
+        if wait is None:
+            wait = float(vcfg.get("snapshot_timeout", 5.0))
+        cam = self._ensure_camera()
+        snap = None if refresh else self.last_snap(max_age=90.0)
+        if snap is not None and snap.get("depth_m") is None:
+            snap = None
+        reused = bool(snap)
+        if snap is None:
+            min_stamp = None
+            if refresh:
+                prev = self.last_snap(max_age=90.0)
+                if prev and prev.get("stamp_sec"):
+                    min_stamp = float(prev["stamp_sec"])
+            snap = cam.wait_snapshot(timeout=wait, min_stamp_sec=min_stamp)
+            if not snap.get("ok"):
+                return None, False, snap.get("error") or "camera snapshot failed"
+            self._store_snap(snap)
+        return snap, reused, None
+
+    def propose_grasp_part(
+        self,
+        query=None,
+        object_id=None,
+        refresh=True,
+        part_hint=None,
+        wait=None,
+        gripper=None,
+    ) -> dict:
+        """问 VLM 该捏物体哪一块，把部位 bbox 反投影成 robot_base_link xyz。"""
+        try:
+            cam = self._ensure_camera()
+            vlm = self._ensure_vlm()
+        except Exception as e:
+            return {"ok": False, "found": False, "error": str(e)}
+
+        span = self.gripper_span(gripper)
+        snap, reused, err = self._get_wrist_snap(refresh=refresh, wait=wait)
+        if err:
+            return {"ok": False, "found": False, "error": err, "gripper": span}
+
+        objects = self.cached_objects(max_age=90.0)
+        try:
+            raw = vlm.propose_grasp_part(
+                snap["jpeg_b64"],
+                query=query or "",
+                objects=objects,
+                width=snap.get("width"),
+                height=snap.get("height"),
+                part_hint=part_hint,
+                object_id=object_id,
+                gripper=span,
+            )
+        except Exception as e:
+            return {
+                "ok": False,
+                "found": False,
+                "error": "VLM grasp part failed: {}".format(e),
+                "gripper": span,
+            }
+
+        if not raw.get("ok"):
+            raw["reused_snap"] = reused
+            raw.setdefault("gripper", span)
+            return raw
+        if not raw.get("found"):
+            raw["reused_snap"] = reused
+            raw.setdefault("gripper", span)
+            raw["objects"] = [self._llm_scene_object(o) for o in objects]
+            return raw
+
+        label = raw.get("object_label") or query or "object"
+        obj, skip = self._unproject_bbox_to_object(
+            cam, snap, raw["bbox_xyxy"], label,
+            extra={
+                "grasp_part": True,
+                "part": raw.get("part"),
+                "part_label": raw.get("part_label"),
+                "why": raw.get("why"),
+                "thickness_est_m": raw.get("thickness_est_m"),
+                "fit": raw.get("fit"),
+                "confidence": 0.85,
+            },
+        )
+        if skip:
+            return {
+                "ok": False,
+                "found": False,
+                "error": skip.get("reason") or "part bbox has no 3D",
+                "bbox_xyxy": skip.get("bbox_xyxy") or raw.get("bbox_xyxy"),
+                "part": raw.get("part"),
+                "part_label": raw.get("part_label"),
+                "reused_snap": reused,
+                "gripper": span,
+            }
+
+        matched = None
+        if object_id is not None or query:
+            matched = self.match_object(query=query, object_id=object_id, max_age=90.0)
+        if matched is None and objects:
+            matched = objects[0]
+        if matched is not None:
+            obj["id"] = matched.get("id")
+            if not obj.get("label"):
+                obj["label"] = matched.get("label")
+        else:
+            obj["id"] = 0
+
+        with self._lock:
+            self._last_grasp_part = dict(obj)
+
+        public = {
+            "ok": True,
+            "found": True,
+            "query": query,
+            "object_id": obj.get("id"),
+            "object_label": obj.get("label"),
+            "part": obj.get("part"),
+            "part_label": obj.get("part_label"),
+            "why": obj.get("why"),
+            "bbox_xyxy": obj.get("bbox_xyxy"),
+            "x": obj.get("x"),
+            "y": obj.get("y"),
+            "z": obj.get("z"),
+            "thickness_est_m": raw.get("thickness_est_m"),
+            "fit": raw.get("fit") or "ok",
+            "gripper": span,
+            "reliable": obj.get("reliable"),
+            "reused_snap": reused,
+            "object": None if matched is None else self._llm_scene_object(matched),
+            "hint": (
+                "用返回的 x,y,z 调用 grasp_object；mode 由你根据物体姿态选 side/topdown。"
+                "不要改坐标、不要框整个物体。"
+            ),
+        }
+        if snap.get("stamp_sec") is not None:
+            public["image_stamp_sec"] = snap.get("stamp_sec")
+        return public
+
+    def _llm_scene_object(self, o: dict, now: float = None) -> dict:
+        """给对话 LLM 的检测结果：label + 基座 3D，不含规则 grasp_mode。"""
+        now = time.time() if now is None else now
+        out = {
+            "id": o.get("id"),
+            "label": o.get("label") or o.get("class_name"),
+            "x": o.get("x"),
+            "y": o.get("y"),
+            "z": o.get("z"),
+            "bbox_xyxy": o.get("bbox_xyxy"),
+            "approx_height_m": o.get("approx_height_m"),
+            "age_s": round(now - float(o.get("_wall", now)), 3),
+            "part": o.get("part"),
+            "part_label": o.get("part_label"),
+        }
+        return {k: v for k, v in out.items() if v is not None or k in ("id", "label", "x", "y", "z")}
 
     def _public_object(self, o: dict, now: float = None) -> dict:
         now = time.time() if now is None else now
@@ -298,6 +488,76 @@ class Perception:
         if max_age and max_age > 0 and (time.time() - float(snap.get("t", 0))) > max_age:
             return None
         return snap
+
+    def _store_snap(self, snap):
+        if not snap or not snap.get("ok"):
+            return
+        with self._lock:
+            stored = dict(snap)
+            stored["t"] = time.time()
+            self._last_snap = stored
+
+    def ask_vlm(self, question: str, refresh: bool = False, wait: float = None, context: dict = None) -> dict:
+        """对腕部画面提问（只谈视觉事实）。默认复用最近一次 detect_scene 的图。"""
+        vcfg = self.cfg.vision_llm or {}
+        if wait is None:
+            wait = float(vcfg.get("snapshot_timeout", 5.0))
+        try:
+            cam = self._ensure_camera()
+            vlm = self._ensure_vlm()
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+        q = (question or "").strip()
+        low = q.lower()
+        asks_how = (
+            "topdown" in low
+            or "侧抓" in q
+            or "顶抓" in q
+            or "侧夹" in q
+            or "怎么抓" in q
+            or "如何抓" in q
+            or ("side" in low and ("抓" in q or "夹" in q or "mode" in low))
+        )
+        if asks_how:
+            q = (
+                "请只描述画面事实：物体是什么、在图像什么位置、是立着还是躺着、颜色和形状。"
+                "不要回答该怎么抓。"
+            )
+
+        snap = None if refresh else self.last_snap(max_age=90.0)
+        reused = bool(snap)
+        if snap is None:
+            min_stamp = None
+            if refresh:
+                prev = self.last_snap(max_age=90.0)
+                if prev and prev.get("stamp_sec"):
+                    min_stamp = float(prev["stamp_sec"])
+            snap = cam.wait_snapshot(timeout=wait, min_stamp_sec=min_stamp)
+            if not snap.get("ok"):
+                return {
+                    "ok": False,
+                    "error": snap.get("error") or "camera snapshot failed",
+                }
+            self._store_snap(snap)
+
+        objects = self.cached_objects(max_age=90.0)
+        try:
+            out = vlm.ask(
+                snap["jpeg_b64"],
+                q,
+                objects=objects,
+                width=snap.get("width"),
+                height=snap.get("height"),
+                context=context,
+            )
+        except Exception as e:
+            return {"ok": False, "error": "VLM ask failed: {}".format(e)}
+        out["reused_snap"] = reused
+        out["objects"] = [self._llm_scene_object(o) for o in objects]
+        if snap.get("stamp_sec") is not None:
+            out["image_stamp_sec"] = snap.get("stamp_sec")
+        return out
 
     def clear_objects(self):
         with self._lock:

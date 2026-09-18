@@ -95,14 +95,14 @@ runtime.py  ArmRuntime
 
 **夹爪** `open_gripper` `close_gripper` `set_gripper`
 
-**感知 / 技能** `detect_scene` `search_objects` `plan_grasp` `grasp_object` `detect_bottles` `detect_hands` `search_bottle` `approach_object` `grasp_object_at` `grasp_detected_bottle` `deliver_to_hand` `handover_to_hand` `grasp_and_handover` `trigger_grasp_flow`
+**感知 / 技能** `detect_scene` `propose_grasp_part` `search_objects` `plan_grasp` `grasp_object` `detect_bottles` `detect_hands` `search_bottle` `approach_object` `grasp_object_at` `grasp_detected_bottle` `deliver_to_hand` `handover_to_hand` `grasp_and_handover` `trigger_grasp_flow`
 
 命名姿态：`home` / `watch` / `watch_alt_left` / `watch_alt_right` / `watch_hand`。
 
 LLM 侧约定：
 
-- 抓任意物体：`detect_scene` 看列表 → `grasp_object(query=...)`（Qwen-VL 规划接近/抓取姿态，不再固定径向侧抓）
-- 视野没有目标：`search_objects(query=...)` 扫视观察位
+- 抓任意物体：`propose_grasp_part(query=...)`（VLM 按夹爪开度选能夹住的部位 box + xyz）→ `grasp_object(mode, x,y,z)`
+- 视野没有目标：`search_objects(query=...)` 扫视观察位，再 `propose_grasp_part`
 - 找瓶、抓瓶（兼容）：`search_bottle` / `grasp_detected_bottle` / `grasp_and_handover`（内部已走通用 VLM 抓取）
 - 「把东西/瓶子给我」：已夹着用 `handover_to_hand`，否则 `grasp_and_handover` 或先 `grasp_object` 再递
 - `get_robot_state` 里 `connected=false` 时，全零关节是软件默认值，不是机械臂真在 home
@@ -268,6 +268,10 @@ cd /home/ap/ArmAgent
 python3 -m arm_agent chat
 
 
+//stop
+bash /home/ap/kill_robot_all.sh
+
+
 python3 -m arm_agent call enable_arm
 python3 -m arm_agent call move_to_named_pose --args '{"name":"watch"}'
 python3 -m arm_agent call search_bottle
@@ -330,6 +334,7 @@ python3 -m arm_agent view-cameras --no-window
 
 | 意图       | 工具                      |
 | -------- | ----------------------- |
+| 抓任意物体    | `propose_grasp_part` → `grasp_object` |
 | 只抓桌上的瓶子  | `grasp_detected_bottle` |
 | 已知坐标抓    | `grasp_object_at`       |
 | 抓完再递到手上  | `grasp_and_handover`    |

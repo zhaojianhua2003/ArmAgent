@@ -75,6 +75,41 @@ grasp.xyz 贴近最新测得坐标（偏移通常 <3cm）。不要再规划 appr
 }
 """
 
+ASK_SYSTEM = """你是机械臂腕部相机的视觉助手。
+腕部相机从夹爪后方往外看。画面里出现瓶子通常是桌上的，不等于夹在手指里。
+判断夹爪是否夹着：
+- 夹着：物体卡在两指之间、很近、常被手指挡住一部分。
+- 没夹着：能看到完整躺在桌上的瓶子、物体在画面远处/桌面、指缝是空的。
+只回答画面事实：是什么、在图像哪、立着还是躺着、夹爪里有没有东西。
+已给的 robot_base_link xyz 来自深度+TF；若物体 xyz 离末端较远，那是桌上的，不要说夹着。
+禁止建议抓取方式（不要提 side/topdown/侧抓/顶抓）。
+用中文简短回答。尽量输出 JSON：{"answer":"……","in_gripper":false}
+"""
+
+GRASP_PART_SYSTEM = """你是机械臂腕部相机的抓取部位标注器。
+只输出一个 JSON 对象，不要 markdown，不要解释。
+用户要抓某个物体时，根据夹爪开度判断「夹哪里才能夹住」，标出那一小块，不要框整个物体。
+
+夹爪是两指平行开合：开度单位米，0=闭合，最大约 0.07m（7cm）。
+抓取前会先张到给定的抓取开度。你必须用这个开度判断：
+- 夹持方向上的厚度必须小于最大开度，并留约 1cm 余量（厚度 ≲ 可用开度）。
+- 比夹爪更粗的部位夹不住，不要标。
+- 太细的绳、腿、尾巴、薄片容易滑，不要标，改选能被两指包住的厚实部位。
+- 框要紧贴可夹部位，框的短边大致对应夹持厚度。
+- 瓶子/罐子：夹瓶身中段（直径通常 5~6.5cm，全开夹爪刚好），不要瓶盖。
+- 杯子：杯身或把手中能夹住的一段。
+- 毛绒/玩具：夹躯干最厚且仍小于夹爪开度的地方。
+- 忽略机械臂、夹爪、桌面、人手。
+bbox_xyxy 是像素 [x1,y1,x2,y2]，整数，相对当前图像宽高。
+禁止输出 xyz。禁止建议 side/topdown。
+格式：
+{"found":true,"object_label":"upright water bottle","part":"body","part_label":"瓶身中段","bbox_xyxy":[120,150,200,260],"thickness_est_m":0.055,"fit":"ok","why":"直径约5.5cm，小于夹爪7cm"}
+夹不住：
+{"found":false,"reason":"物体最细处仍宽于夹爪开度"}
+找不到物体：
+{"found":false,"reason":"画面里没有用户要的物体"}
+"""
+
 
 def _resolve_api_key(cfg: dict) -> str:
     key = (cfg.get("api_key") or "").strip()
@@ -131,7 +166,7 @@ class VisionLLM:
         )
         return self._client
 
-    def _chat_vision(self, system: str, user_text: str, jpeg_b64: str) -> dict:
+    def _chat_vision(self, system: str, user_text: str, jpeg_b64: str, as_json: bool = True):
         client = self._client_or_create()
         model = self.cfg.get("model", "qwen-vl-plus")
         content = [
@@ -151,6 +186,8 @@ class VisionLLM:
             max_tokens=int(self.cfg.get("max_tokens", 2048)),
         )
         raw = (resp.choices[0].message.content or "").strip()
+        if not as_json:
+            return raw
         data = _extract_json(raw)
         if not isinstance(data, dict):
             raise ValueError("VLM JSON root must be object, got {}".format(type(data)))
@@ -170,23 +207,197 @@ class VisionLLM:
             if not isinstance(obj, dict):
                 continue
             label = str(obj.get("label") or obj.get("class_name") or "").strip()
-            bbox = obj.get("bbox_xyxy") or obj.get("bbox") or obj.get("box")
-            if not label or not bbox or len(bbox) < 4:
+            bbox = parse_bbox_xyxy(
+                obj.get("bbox_xyxy") or obj.get("bbox") or obj.get("box"),
+                width,
+                height,
+            )
+            if not label or not bbox:
                 continue
-            try:
-                x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
-            except (TypeError, ValueError):
-                continue
-            # 若模型给出 0~1 归一化，转成像素
-            if 0 <= x1 <= 1 and 0 <= y1 <= 1 and 0 <= x2 <= 1 and 0 <= y2 <= 1 and width > 1:
-                x1, x2 = x1 * width, x2 * width
-                y1, y2 = y1 * height, y2 * height
             cleaned.append({
                 "label": label,
-                "bbox_xyxy": [int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))],
+                "bbox_xyxy": bbox,
                 "confidence": float(obj.get("confidence", 0.8)),
             })
         return {"ok": True, "objects": cleaned, "raw": data}
+
+    def ask(
+        self,
+        jpeg_b64: str,
+        question: str,
+        objects: Optional[List[dict]] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        context: Optional[dict] = None,
+    ) -> dict:
+        lines = []
+        for o in objects or []:
+            lines.append(
+                "id={id} label={label} xyz=({x:.3f},{y:.3f},{z:.3f}) bbox={bbox}".format(
+                    id=o.get("id"),
+                    label=o.get("label") or o.get("class_name"),
+                    x=float(o.get("x", 0)),
+                    y=float(o.get("y", 0)),
+                    z=float(o.get("z", 0)),
+                    bbox=o.get("bbox_xyxy"),
+                )
+            )
+        ctx = context or {}
+        extra = []
+        if ctx.get("ee_xyz"):
+            extra.append("末端 ee_xyz={}".format(ctx.get("ee_xyz")))
+        if ctx.get("gripper") is not None:
+            extra.append("夹爪开度 gripper={}".format(ctx.get("gripper")))
+        if ctx.get("gripper_cmd") is not None:
+            extra.append("夹爪指令 gripper_cmd={}".format(ctx.get("gripper_cmd")))
+        if ctx.get("ee_to_bottle_m") is not None:
+            extra.append("末端到最近物体 ee_to_bottle_m={}m".format(ctx.get("ee_to_bottle_m")))
+        if ctx.get("bottle_xyz"):
+            extra.append("最近物体 xyz={}".format(ctx.get("bottle_xyz")))
+        user = (
+            "图像尺寸 {w}x{h}。\n"
+            "机械臂状态：{st}\n"
+            "已测物体（robot_base_link，米）：\n{objs}\n"
+            "问题：{q}\n"
+            "夹爪是否夹着请看两指之间；桌上的躺瓶不要说成夹着。"
+        ).format(
+            w=int(width or 0),
+            h=int(height or 0),
+            st="; ".join(extra) if extra else "(none)",
+            objs="\n".join(lines) if lines else "(none)",
+            q=(question or "").strip() or (
+                "描述画面中可抓物体：是什么、在画面什么位置、立着还是躺着、夹爪里有没有东西。"
+            ),
+        )
+        raw = self._chat_vision(ASK_SYSTEM, user, jpeg_b64, as_json=False)
+        answer = raw
+        parsed = None
+        try:
+            parsed = _extract_json(raw)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            answer = str(parsed.get("answer") or parsed.get("rationale") or raw).strip()
+        out = {
+            "ok": True,
+            "answer": answer,
+            "raw": parsed if parsed is not None else raw,
+        }
+        if isinstance(parsed, dict) and "in_gripper" in parsed:
+            out["in_gripper"] = bool(parsed.get("in_gripper"))
+        return out
+
+    def propose_grasp_part(
+        self,
+        jpeg_b64: str,
+        query: str,
+        objects: Optional[List[dict]] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        part_hint: Optional[str] = None,
+        object_id: Optional[int] = None,
+        gripper: Optional[dict] = None,
+    ) -> dict:
+        lines = []
+        for o in objects or []:
+            h = o.get("approx_height_m")
+            htxt = "" if h is None else " height≈{:.3f}m".format(float(h))
+            lines.append(
+                "id={id} label={label} xyz=({x:.3f},{y:.3f},{z:.3f}) bbox={bbox}{ht}".format(
+                    id=o.get("id"),
+                    label=o.get("label") or o.get("class_name"),
+                    x=float(o.get("x", 0)),
+                    y=float(o.get("y", 0)),
+                    z=float(o.get("z", 0)),
+                    bbox=o.get("bbox_xyxy"),
+                    ht=htxt,
+                )
+            )
+        hint = ""
+        if part_hint:
+            hint = "尽量仍标注部位「{}」，只根据新画面把框画准。\n".format(part_hint)
+        g = gripper or {}
+        user = (
+            "图像尺寸 {w}x{h} 像素。\n"
+            "夹爪开度：当前 {cur_m:.3f}m（{cur_cm:.1f}cm），"
+            "全开最大 {max_m:.3f}m（{max_cm:.1f}cm），"
+            "抓取前会张到 {open_m:.3f}m（{open_cm:.1f}cm）。"
+            "可夹厚度必须 ≲ {use_m:.3f}m（{use_cm:.1f}cm）。\n"
+            "用户要抓：{query}\n"
+            "指定 object_id：{oid}\n"
+            "{hint}"
+            "已测整物（仅供参考，抓取框必须是夹爪能夹住的那一块）：\n{objs}\n"
+            "根据夹爪开度选出能夹住的部位 bbox_xyxy。只输出 JSON。"
+        ).format(
+            w=int(width or 0),
+            h=int(height or 0),
+            cur_m=float(g.get("current_m", g.get("open_m", 0.069))),
+            cur_cm=float(g.get("current_cm", 6.9)),
+            max_m=float(g.get("max_m", 0.07)),
+            max_cm=float(g.get("max_cm", 7.0)),
+            open_m=float(g.get("open_m", 0.069)),
+            open_cm=float(g.get("open_cm", 6.9)),
+            use_m=float(g.get("usable_m", 0.06)),
+            use_cm=float(g.get("usable_cm", 6.0)),
+            query=(query or "").strip() or "画面中最适合抓的物体",
+            oid=object_id if object_id is not None else "auto",
+            hint=hint,
+            objs="\n".join(lines) if lines else "(none)",
+        )
+        data = self._chat_vision(GRASP_PART_SYSTEM, user, jpeg_b64)
+        if not bool(data.get("found", True)):
+            return {
+                "ok": True,
+                "found": False,
+                "reason": str(data.get("reason") or "VLM did not find a graspable part"),
+                "gripper": g,
+                "raw": data,
+            }
+        bbox = parse_bbox_xyxy(
+            data.get("bbox_xyxy") or data.get("bbox") or data.get("box"),
+            int(width or 0),
+            int(height or 0),
+        )
+        if not bbox:
+            return {"ok": False, "found": False, "error": "VLM grasp part missing bbox", "raw": data}
+        thickness = data.get("thickness_est_m")
+        try:
+            thickness = float(thickness) if thickness is not None else None
+        except (TypeError, ValueError):
+            thickness = None
+        fit = str(data.get("fit") or "ok").strip().lower()
+        max_m = float(g.get("max_m", 0.07))
+        if fit in ("too_thick", "too_wide", "cannot") or (
+            thickness is not None and thickness > max_m + 0.005
+        ):
+            return {
+                "ok": True,
+                "found": False,
+                "reason": str(
+                    data.get("why") or data.get("reason")
+                    or "part thicker than gripper ({:.3f}m > {:.3f}m)".format(
+                        thickness if thickness is not None else -1.0, max_m
+                    )
+                ),
+                "thickness_est_m": thickness,
+                "fit": fit or "too_thick",
+                "gripper": g,
+                "raw": data,
+            }
+        part = str(data.get("part") or data.get("part_label") or "body").strip() or "body"
+        return {
+            "ok": True,
+            "found": True,
+            "object_label": str(data.get("object_label") or query or "").strip(),
+            "part": part,
+            "part_label": str(data.get("part_label") or part).strip(),
+            "bbox_xyxy": bbox,
+            "thickness_est_m": thickness,
+            "fit": fit or "ok",
+            "why": str(data.get("why") or data.get("rationale") or "").strip(),
+            "gripper": g,
+            "raw": data,
+        }
 
     def plan_grasp(
         self,
@@ -342,6 +553,25 @@ class VisionLLM:
             "rationale": str(data.get("rationale") or "refined"),
             "raw": data,
         }
+
+
+def parse_bbox_xyxy(bbox, width: int = 0, height: int = 0):
+    if not bbox or len(bbox) < 4:
+        return None
+    try:
+        x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+    except (TypeError, ValueError):
+        return None
+    if 0 <= x1 <= 1 and 0 <= y1 <= 1 and 0 <= x2 <= 1 and 0 <= y2 <= 1 and width > 1:
+        x1, x2 = x1 * width, x2 * width
+        y1, y2 = y1 * height, y2 * height
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    if (x2 - x1) < 4 or (y2 - y1) < 4:
+        return None
+    return [int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))]
 
 
 def _pose_dict(p: dict) -> dict:

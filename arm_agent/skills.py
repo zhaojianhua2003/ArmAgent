@@ -21,6 +21,20 @@ class Skills:
         self._judge = MotionJudge(cfg)
         self._maybe_restore_grasp()
 
+    def _live_gripper(self):
+        gcfg = self.cfg.gripper or {}
+        out = {
+            "max_m": float(gcfg.get("max", 0.07)),
+            "open_m": float(gcfg.get("open", 0.069)),
+        }
+        try:
+            state = self.robot.get_state()
+            if state.get("ok") and state.get("gripper") is not None:
+                out["current_m"] = float(state["gripper"])
+        except Exception:
+            pass
+        return out
+
     def _check_workspace(self, x, y, z, loose=False):
         ws = self.cfg.workspace
         xy = math.sqrt(x * x + y * y)
@@ -40,7 +54,7 @@ class Skills:
         self,
         x, y, z,
         distance=None,
-        clip_z=True,
+        clip_z=False,
         loose_ws=False,
         orient=None,
         quick=False,
@@ -81,7 +95,7 @@ class Skills:
         x, y, z,
         distance=None,
         max_velocity=None,
-        clip_z=True,
+        clip_z=False,
         loose_ws=False,
         orient=None,
         stop_func=None,
@@ -112,67 +126,25 @@ class Skills:
     def approach_object(self, x, y, z, distance=None, max_velocity=None):
         if distance is None:
             distance = float(self.cfg.motion.get("approach_distance", 0.12))
-        # 0.12m 后退在桌面易拉罐上经常不可达（j5 限位）；逐步缩短直到 IK 成功
-        distances = [distance]
-        for d in (0.10, 0.08, 0.06, 0.04):
-            if d < distance:
-                distances.append(d)
         self.robot.open_gripper(wait=False)
-        last = None
-        for d in distances:
-            result = self._move_to_xyz(x, y, z, distance=d, max_velocity=max_velocity)
-            if result.get("ok"):
-                result["approach_distance"] = d
-                result["message"] = "approached object at ({:.3f}, {:.3f}, {:.3f}), back={:.2f}m".format(
-                    x, y, z, d
-                )
-                return result
-            last = result
-        if last is not None:
-            last["tried_distances"] = distances
-        return last
+        result = self._move_to_xyz(x, y, z, distance=distance, max_velocity=max_velocity, clip_z=False)
+        if result.get("ok"):
+            result["approach_distance"] = distance
+            result["message"] = "approached object at ({:.3f}, {:.3f}, {:.3f}), back={:.2f}m".format(
+                x, y, z, distance
+            )
+        else:
+            result["tried_distances"] = [distance]
+        return result
 
     def grasp_object_at(self, x, y, z, max_velocity=None):
-        """接近 -> 前探 -> 合爪。没夹住则在失败点附近后退重检再夹，不回 home。"""
-        retry_cfg = self.cfg.grasp_retry or {}
-        max_attempts = int(retry_cfg.get("max_attempts", 3))
-        attempts = []
-        target = [float(x), float(y), float(z)]
-        last = None
-        for i in range(max(1, max_attempts)):
-            result = self._grasp_object_at_once(
-                target[0], target[1], target[2], max_velocity=max_velocity
-            )
-            result["attempt"] = i + 1
-            attempts.append({
-                "attempt": i + 1,
-                "ok": result.get("ok"),
-                "stage": result.get("stage"),
-                "target": list(target),
-                "message": result.get("message") or result.get("error"),
-            })
-            last = result
-            if result.get("ok"):
-                result["attempts"] = attempts
-                return result
-            if i + 1 >= max_attempts:
-                break
-            recovered = self._recover_near_miss(target, max_velocity=max_velocity)
-            attempts[-1]["recover"] = {
-                "ok": recovered.get("ok"),
-                "error": recovered.get("error"),
-                "xyz": recovered.get("xyz"),
-            }
-            if not recovered.get("ok"):
-                result["attempts"] = attempts
-                result["stage"] = "retry_search"
-                result["error"] = recovered.get("error") or result.get("error") or "grasp missed, no bottle nearby"
-                return result
-            target = recovered["xyz"]
-        if last is None:
-            last = {"ok": False, "error": "grasp not attempted", "stage": "grasp"}
-        last["attempts"] = attempts
-        return last
+        """已弃用：改走几何抓取，不再用固定侧抓 + loop。"""
+        return self.grasp_object(
+            query=None,
+            search=True,
+            max_velocity=max_velocity,
+            near_xyz=[float(x), float(y), float(z)],
+        )
 
     def _grasp_object_at_once(self, x, y, z, max_velocity=None):
         if (self.cfg.loop or {}).get("enabled", False):
@@ -297,7 +269,7 @@ class Skills:
         ee, _ = self._current_xyz()
         bottle = self._tracked_bottle(lock, loop_cfg)
         commanded = calculate_approach_position(target, distance=distance)
-        commanded[2] = self.kin.clip_grasp_z(commanded[2])
+        # 不再把 z 夹到 6–12 cm
         bottle_xyz = [bottle["x"], bottle["y"], bottle["z"]] if bottle else None
         bottle_age = None if not bottle else float(bottle.get("age_s", 0.0))
         max_age = float(loop_cfg.get("bottle_max_age_s", 0.8))
@@ -517,8 +489,8 @@ class Skills:
     def search_objects(self, query=None, max_velocity=None, require_reliable=True):
         """扫视观察位，每处 VLM detect_scene，直到匹配 query。
 
-        require_reliable=True 时：bbox 贴顶 / z 被修补的检测会继续换观察位，
-        避免用不可靠 3D 去抓。
+        require_reliable=True 时：xy 出工作空间才换观察位。
+        z_repaired / clipped_top 仍可用（躺瓶贴桌很常见）。
         """
         search_cfg = self.cfg.search or {}
         poses = list(search_cfg.get("poses") or ["watch", "watch_alt_left", "watch_alt_right"])
@@ -579,11 +551,7 @@ class Skills:
             steps.append(step)
             if not matched:
                 continue
-            good = (
-                matched.get("reliable", True)
-                and not matched.get("clipped_top")
-                and not matched.get("z_repaired")
-            )
+            good = matched.get("reliable", True)
             if good or not require_reliable:
                 return {
                     "ok": True,
@@ -601,9 +569,8 @@ class Skills:
             if fallback_match is None:
                 fallback_match, fallback_pose = matched, name
             print(
-                "[search] '{}' at '{}' unreliable (clipped_top={}, z_repaired={}), try next pose".format(
+                "[search] '{}' at '{}' unreliable (reliable=False), try next pose".format(
                     matched.get("label"), name,
-                    matched.get("clipped_top"), matched.get("z_repaired"),
                 )
             )
 
@@ -665,7 +632,6 @@ class Skills:
         if any(w in label for w in upright_words):
             return "upright"
 
-        # bbox 高>宽 → 竖直；宽明显大于高 → 躺倒
         bbox = obj.get("bbox_xyxy") or obj.get("bbox")
         try:
             if bbox and len(bbox) >= 4:
@@ -679,7 +645,6 @@ class Skills:
         except Exception:
             pass
 
-        # z 较高更像竖放中部；很低更像躺在桌面
         try:
             z = float(obj.get("z", (plan or {}).get("grasp", {}).get("z", 0.1)))
         except Exception:
@@ -688,150 +653,234 @@ class Skills:
             return "upright"
         return "lying"
 
-    def _apply_orientation_grasp(self, plan):
-        """瓶/罐：竖直→水平侧抓；躺倒→顶抓。并重写接近/合爪几何。"""
+    def _geometric_rpy(self, mode, xyz, yaw_offset=0.0, tilt_rad=0.0, long_axis_xy=None):
         from .kinematics import (
             get_grasp_orientation,
+            get_pitched_side_orientation,
             get_topdown_orientation,
+            get_pitched_topdown_orientation,
             rotation_to_rpy,
-            calculate_approach_position,
-            calculate_topdown_approach,
         )
 
-        obj = plan.get("object") or {}
-        pose = self._infer_bottle_pose(obj, plan)
-        if pose is None:
-            return plan
+        if (mode or "").lower() in ("top", "topdown", "y_down"):
+            if abs(float(tilt_rad or 0.0)) > 1e-4:
+                return rotation_to_rpy(get_pitched_topdown_orientation(
+                    xyz, tilt_rad, long_axis_xy=long_axis_xy, yaw_offset=yaw_offset,
+                ))
+            return rotation_to_rpy(get_topdown_orientation(
+                xyz, yaw_offset=yaw_offset, long_axis_xy=long_axis_xy,
+            ))
+        tilt = float(tilt_rad or 0.0)
+        if abs(tilt) > 1e-4:
+            return rotation_to_rpy(get_pitched_side_orientation(xyz, tilt))
+        return rotation_to_rpy(get_grasp_orientation(xyz))
 
-        grasp = dict(plan.get("grasp") or {})
-        try:
-            x = float(grasp.get("x", obj.get("x")))
-            y = float(grasp.get("y", obj.get("y")))
-            z = float(grasp.get("z", obj.get("z", 0.08)))
-        except Exception:
-            return plan
+    def _ik_tols(self, kind="approach"):
+        motion = self.cfg.motion or {}
+        if kind == "grasp":
+            return (
+                float(motion.get("grasp_pos_tol", 0.003)),
+                float(motion.get("grasp_rot_tol", 0.22)),
+            )
+        return (
+            float(motion.get("ik_pos_tol", 0.005)),
+            float(motion.get("ik_rot_tol", 0.25)),
+        )
 
+    def _keep_mode_hint(self, mode, ik=None):
+        mode = mode or "?"
+        pos_e = None if not ik else ik.get("position_error")
+        rot_e = None if not ik else ik.get("orientation_error")
+        if (
+            pos_e is not None and rot_e is not None
+            and 0.0 <= float(pos_e) <= 0.01 and float(rot_e) > 0.10
+        ):
+            return (
+                "keep mode={}; IK pos is already close, rot_err is wrist j5 limit "
+                "at table height. Do not nudge xyz/z. Retry grasp_object with the SAME "
+                "mode and the detected xyz."
+            ).format(mode)
+        return (
+            "keep mode={}; ask_vlm(refresh=true) where the object is "
+            "(in image / relative to gripper), then retry grasp_object with the SAME mode "
+            "and updated xyz. Do not switch side/topdown."
+        ).format(mode)
+
+    def _geometric_grasp_plan(self, target, objects=None, prior=None, force_mode=None, mode=None):
+        """检测 3D + 指定 mode 生成接近/抓取路点。mode 必须由 LLM/VLM 给出。"""
+        from .kinematics import offset_surface_to_axis, calculate_mode_approach
+
+        obj = target or {}
+        objects = objects if objects is not None else [obj]
+        prior = prior or {}
+        motion = self.cfg.motion or {}
         z_floor = float((self.cfg.workspace or {}).get("z_floor", 0.03))
-        out = dict(plan)
+        radius = float(motion.get("object_radius_m", 0.03))
+        approach_d = float(motion.get("approach_distance", 0.12))
 
-        if pose == "lying":
-            z_grasp = max(z_floor + 0.02, min(float(z), 0.10))
-            rpy = rotation_to_rpy(get_topdown_orientation([x, y, z_grasp]))
-            approach_xyz = calculate_topdown_approach([x, y, z_grasp], height=0.12)
+        x = float(obj.get("x", 0.0))
+        y = float(obj.get("y", 0.0))
+        z = float(obj.get("z", 0.08))
+
+        mode = str(force_mode or mode or prior.get("mode") or "").lower().strip()
+        if mode == "top":
             mode = "topdown"
-            rationale_prefix = "lying bottle → top-down"
+        if mode not in ("side", "topdown", "y_down"):
+            return {
+                "ok": False,
+                "error": "mode required: pass side or topdown (LLM/VLM decides, no z-threshold rule)",
+                "object": obj,
+                "objects": objects,
+            }
+        if mode == "y_down":
+            mode = "topdown"
+        pose = self._infer_bottle_pose(obj)
+        # 部位抓点已经是夹爪目标，不要再按瓶半径外推。整物侧抓仍外推到轴线。
+        if mode not in ("top", "topdown") and not obj.get("grasp_part") and not (prior or {}).get("grasp_part"):
+            x, y, z = offset_surface_to_axis([x, y, z], radius=radius)
+        if mode in ("top", "topdown"):
+            z_grasp = max(z_floor + 0.02, z - 0.03)
         else:
-            # 竖直：水平横抓瓶身中部
-            z_grasp = max(z_floor + 0.04, min(float(z), 0.16))
-            rpy = rotation_to_rpy(get_grasp_orientation([x, y, z_grasp]))
-            approach_xyz = calculate_approach_position([x, y, z_grasp], distance=0.13)
-            approach_xyz[2] = z_grasp
-            mode = "side"
-            rationale_prefix = "upright bottle → horizontal side"
+            z_grasp = max(z_floor + 0.04, z)
+
+        grasp_xyz = [x, y, z_grasp]
+        approach_xyz = calculate_mode_approach(grasp_xyz, mode=mode, distance=approach_d)
+        long_axis = obj.get("long_axis_xy") or prior.get("long_axis_xy")
+        rpy = self._geometric_rpy(mode, grasp_xyz, long_axis_xy=long_axis)
+        if mode in ("top", "topdown"):
+            rationale = prior.get("rationale") or "top-down grasp (LLM/VLM mode)"
+        else:
+            rationale = prior.get("rationale") or "horizontal side grasp (LLM/VLM mode)"
 
         approach = {
             "x": approach_xyz[0], "y": approach_xyz[1], "z": approach_xyz[2],
             "roll": rpy[0], "pitch": rpy[1], "yaw": rpy[2],
             "mode": mode,
+            "long_axis_xy": long_axis,
         }
         grasp = {
-            "x": x, "y": y, "z": z_grasp,
+            "x": grasp_xyz[0], "y": grasp_xyz[1], "z": grasp_xyz[2],
             "roll": rpy[0], "pitch": rpy[1], "yaw": rpy[2],
             "mode": mode,
+            "long_axis_xy": long_axis,
         }
-        out["mode"] = mode
-        out["approach"] = approach
-        out["grasp"] = grasp
-        out["object_pose"] = pose
-        prev = out.get("rationale") or ""
-        out["rationale"] = (
-            (rationale_prefix + "; " + prev) if prev else rationale_prefix
-        ).strip()
+        return {
+            "ok": True,
+            "object": obj,
+            "objects": objects,
+            "approach": approach,
+            "grasp": grasp,
+            "gripper_open": float(prior.get("gripper_open", self.cfg.gripper.get("open", 0.069))),
+            "lift_z": float(prior.get("lift_z", 0.08)),
+            "rationale": rationale,
+            "mode": mode,
+            "object_pose": pose,
+            "geometric": True,
+            "message": "geometric {} plan for '{}'".format(mode, obj.get("label")),
+        }
+
+    def _apply_orientation_grasp(self, plan):
+        obj = plan.get("object") or {}
+        if not obj and plan.get("grasp"):
+            obj = {
+                "x": plan["grasp"].get("x"),
+                "y": plan["grasp"].get("y"),
+                "z": plan["grasp"].get("z"),
+                "label": (plan.get("object") or {}).get("label"),
+            }
+        built = self._geometric_grasp_plan(
+            obj, plan.get("objects") or [obj], prior=plan, mode=plan.get("mode"),
+        )
+        if not built.get("ok"):
+            return built
+        out = dict(plan)
+        out.update(built)
         return out
 
     def _normalize_plan_mode(self, plan):
-        """归一化 mode，并对瓶/罐按竖直/躺倒改写抓取几何。"""
-        plan = dict(plan)
-        mode = str(plan.get("mode") or "").lower().strip()
-        if mode == "top":
-            mode = "topdown"
+        """按 LLM/VLM 的 mode 生成几何姿态；抓点 xyz 沿用计划（检测值或 LLM 指定）。"""
+        return self._apply_orientation_grasp(dict(plan))
 
-        if mode not in ("topdown", "side", "y_down"):
-            try:
-                dz = float(plan["approach"]["z"]) - float(plan["grasp"]["z"])
-                mode = "topdown" if dz >= 0.08 else "side"
-            except Exception:
-                mode = "side"
-
-        for key in ("approach", "grasp"):
-            pose = dict(plan.get(key) or {})
-            pose["mode"] = mode
-            plan[key] = pose
-        plan["mode"] = mode
-        return self._apply_orientation_grasp(plan)
-
-    def _move_to_pose_rpy(self, pose, max_velocity=None, loose_ws=False):
-        """按 pose.mode 与给定 RPY 做 IK；不因 pitch 强制改 mode。"""
-        from .kinematics import (
-            rpy_to_rotation,
-            get_topdown_orientation,
-            get_grasp_orientation,
-            rotation_to_rpy,
-        )
+    def _move_to_pose_rpy(
+        self,
+        pose,
+        max_velocity=None,
+        loose_ws=False,
+        linear=False,
+        pos_tol=None,
+        rot_tol=None,
+        quick=False,
+    ):
+        """几何姿态 IK。linear=True 时沿直线插值（最后一段抓取）。"""
+        from .kinematics import rpy_to_rotation
 
         p = self._pose_from_plan(pose)
+        mode = str(pose.get("mode") or "").lower()
+        if mode == "top":
+            mode = "topdown"
+        geo = self._geometric_rpy(
+            mode or "side",
+            [p["x"], p["y"], p["z"]],
+            yaw_offset=float(pose.get("yaw_offset") or 0.0),
+            tilt_rad=float(pose.get("tilt_rad") or 0.0),
+            long_axis_xy=pose.get("long_axis_xy"),
+        )
+        p["roll"], p["pitch"], p["yaw"] = geo
+        pose = dict(pose)
+        pose.update(p)
+        pose["mode"] = mode or pose.get("mode")
+
+        if linear:
+            return self._move_linear_to_pose(
+                pose, max_velocity=max_velocity, loose_ws=loose_ws,
+                pos_tol=pos_tol, rot_tol=rot_tol,
+            )
+
         ok, err = self._check_workspace(p["x"], p["y"], p["z"], loose=loose_ws)
         if not ok:
             return {"ok": False, "error": err, "target": p}
 
         state = self.robot.get_state()
         initial = state.get("joints") if state.get("ok") else None
-        mode = str(pose.get("mode") or "").lower()
-        if mode == "top":
-            mode = "topdown"
-
         ori = rpy_to_rotation(p["roll"], p["pitch"], p["yaw"])
+        ik_mode = mode if mode in ("topdown",) else None
         ik = self.kin.solve_ik(
             p["x"], p["y"], p["z"],
             orientation=ori,
             initial_joints=initial,
-            use_grasp_orientation=False,
-            mode=mode if mode in ("topdown", "y_down") else None,
+            use_grasp_orientation=(mode == "side"),
+            orient_xyz=[p["x"], p["y"], p["z"]],
+            mode=ik_mode,
+            pos_tol=pos_tol,
+            rot_tol=rot_tol,
+            quick=quick,
         )
-
-        if not ik.get("reachable") and mode in ("topdown", "y_down"):
-            top_rpy = rotation_to_rpy(get_topdown_orientation([p["x"], p["y"], p["z"]]))
-            ori2 = rpy_to_rotation(top_rpy[0], top_rpy[1], top_rpy[2])
-            ik2 = self.kin.solve_ik(
-                p["x"], p["y"], p["z"],
-                orientation=ori2,
-                initial_joints=initial,
-                use_grasp_orientation=False,
-                mode="topdown",
-            )
-            if ik2.get("reachable") or (
-                ik2.get("position_error", 1e9) < ik.get("position_error", 1e9)
-            ):
-                ik = ik2
-                p["roll"], p["pitch"], p["yaw"] = top_rpy
-                mode = ik.get("mode") or "topdown"
-
-        if not ik.get("reachable") and mode == "side":
-            side_rpy = rotation_to_rpy(get_grasp_orientation([p["x"], p["y"], p["z"]]))
-            ori3 = rpy_to_rotation(side_rpy[0], side_rpy[1], side_rpy[2])
-            ik3 = self.kin.solve_ik(
-                p["x"], p["y"], p["z"],
-                orientation=ori3,
-                initial_joints=initial,
-                use_grasp_orientation=True,
-                orient_xyz=[p["x"], p["y"], p["z"]],
-            )
-            if ik3.get("reachable") or (
-                ik3.get("position_error", 1e9) < ik.get("position_error", 1e9)
-            ):
-                ik = ik3
-                p["roll"], p["pitch"], p["yaw"] = side_rpy
-
+        # 桌面侧抓：位置已到、朝向差在 j5 限位。略下俯再解一次。
+        given_tilt = abs(float(pose.get("tilt_rad") or 0.0))
+        if (
+            not ik.get("reachable")
+            and mode == "side"
+            and given_tilt < 1e-4
+            and 0.0 <= float(ik.get("position_error") or 99) <= 0.012
+        ):
+            for tilt in (-0.18, -0.30):
+                geo2 = self._geometric_rpy("side", [p["x"], p["y"], p["z"]], tilt_rad=tilt)
+                ik2 = self.kin.solve_ik(
+                    p["x"], p["y"], p["z"],
+                    orientation=rpy_to_rotation(*geo2),
+                    initial_joints=initial,
+                    use_grasp_orientation=False,
+                    orient_xyz=[p["x"], p["y"], p["z"]],
+                    pos_tol=pos_tol,
+                    rot_tol=rot_tol,
+                    quick=quick,
+                )
+                if ik2.get("reachable"):
+                    p["roll"], p["pitch"], p["yaw"] = geo2
+                    p["tilt_rad"] = tilt
+                    pose["tilt_rad"] = tilt
+                    ik = ik2
+                    break
         if not ik.get("reachable"):
             return {
                 "ok": False,
@@ -840,176 +889,175 @@ class Skills:
                 ),
                 "ik": ik,
                 "target": p,
+                "hint": self._keep_mode_hint(mode, ik),
             }
         moved = self.robot.move_joints(ik["joints"], max_velocity=max_velocity)
         moved["target"] = p
         moved["ik"] = {
             k: ik[k]
-            for k in ("reachable", "position_error", "orientation_error", "joints", "mode", "relaxed_orientation")
+            for k in ("reachable", "position_error", "orientation_error", "joints", "mode")
             if k in ik
         }
         return moved
+
+    def _move_linear_to_pose(self, pose, max_velocity=None, loose_ws=False, pos_tol=None, rot_tol=None):
+        """从当前末端直线插值到目标，每步 IK。"""
+        motion = self.cfg.motion or {}
+        step = float(motion.get("cartesian_step_m", 0.025))
+        lin_vel = float(motion.get("cartesian_joint_velocity", 0.15))
+        vel = max_velocity if max_velocity is not None else lin_vel
+        vel = min(float(vel), lin_vel)
+
+        ee = self._ee_xyz()
+        target = [float(pose["x"]), float(pose["y"]), float(pose["z"])]
+        if not ee:
+            return self._move_to_pose_rpy(
+                pose, max_velocity=vel, loose_ws=loose_ws,
+                linear=False, pos_tol=pos_tol, rot_tol=rot_tol, quick=True,
+            )
+        dist = math.sqrt(sum((target[i] - ee[i]) ** 2 for i in range(3)))
+        n = max(1, int(math.ceil(dist / max(step, 1e-3))))
+        last = None
+        for i in range(1, n + 1):
+            a = float(i) / float(n)
+            wp = dict(pose)
+            wp["x"] = ee[0] + a * (target[0] - ee[0])
+            wp["y"] = ee[1] + a * (target[1] - ee[1])
+            wp["z"] = ee[2] + a * (target[2] - ee[2])
+            last = self._move_to_pose_rpy(
+                wp, max_velocity=vel, loose_ws=loose_ws,
+                linear=False, pos_tol=pos_tol, rot_tol=rot_tol, quick=True,
+            )
+            if not last.get("ok"):
+                last["cartesian_step"] = i
+                last["cartesian_steps"] = n
+                return last
+        last["cartesian_steps"] = n
+        last["cartesian_dist_m"] = round(dist, 4)
+        return last
 
     def _ee_xyz(self):
         state = self.robot.get_state()
         ee, _ = self._current_xyz(state)
         return ee
 
-    def _fallback_plan(self, target, objects):
-        """无 VLM 时：竖直瓶侧抓，躺倒瓶顶抓。"""
-        from .kinematics import (
-            get_grasp_orientation,
-            get_topdown_orientation,
-            rotation_to_rpy,
-            calculate_approach_position,
-            calculate_topdown_approach,
-        )
+    def _fallback_plan(self, target, objects, mode=None):
+        plan = self._geometric_grasp_plan(target, objects, mode=mode)
+        plan["fallback"] = True
+        return plan
 
-        x, y, z = float(target["x"]), float(target["y"]), float(target["z"])
-        pose = self._infer_bottle_pose(target) or (
-            "upright" if z >= 0.09 else "lying"
-        )
-        z_floor = float((self.cfg.workspace or {}).get("z_floor", 0.03))
-        if pose == "lying":
-            R = get_topdown_orientation([x, y, z])
-            rpy = rotation_to_rpy(R)
-            z_grasp = max(z_floor + 0.02, min(z, 0.10))
-            approach_xyz = calculate_topdown_approach([x, y, z_grasp], height=0.12)
-            rationale = "fallback top-down for lying bottle (no VLM)"
+    def _resolve_grasp_mode(self, target, objects, query=None, mode=None):
+        """mode 由对话 LLM 传入。缺省时只用已有 label（upright/lying），不再问 VLM 该怎么抓。"""
+        mode = str(mode or "").lower().strip()
+        if mode == "top":
             mode = "topdown"
-            grasp_xyz = [x, y, z_grasp]
-        else:
-            R = get_grasp_orientation([x, y, z])
-            rpy = rotation_to_rpy(R)
-            z_grasp = max(z_floor + 0.04, min(z, 0.16))
-            approach_xyz = calculate_approach_position([x, y, z_grasp], distance=0.13)
-            approach_xyz[2] = z_grasp
-            rationale = "fallback horizontal side for upright bottle (no VLM)"
-            mode = "side"
-            grasp_xyz = [x, y, z_grasp]
-        approach = {
-            "x": approach_xyz[0], "y": approach_xyz[1], "z": approach_xyz[2],
-            "roll": rpy[0], "pitch": rpy[1], "yaw": rpy[2],
-            "mode": mode,
-        }
-        grasp = {
-            "x": grasp_xyz[0], "y": grasp_xyz[1], "z": grasp_xyz[2],
-            "roll": rpy[0], "pitch": rpy[1], "yaw": rpy[2],
-            "mode": mode,
-        }
+        if mode in ("side", "topdown", "y_down"):
+            return {"ok": True, "mode": "topdown" if mode == "y_down" else mode, "source": "llm"}
+        pose = self._infer_bottle_pose(target)
+        if pose == "upright":
+            return {"ok": True, "mode": "side", "source": "label"}
+        if pose == "lying":
+            return {"ok": True, "mode": "topdown", "source": "label"}
         return {
-            "ok": True,
-            "object": target,
-            "objects": objects,
-            "approach": approach,
-            "grasp": grasp,
-            "gripper_open": float(self.cfg.gripper.get("open", 0.069)),
-            "lift_z": 0.08,
-            "rationale": rationale,
-            "fallback": True,
-            "mode": mode,
-            "object_pose": pose,
-            "message": "fallback {} plan for '{}'".format(mode, target.get("label")),
+            "ok": False,
+            "error": "need mode=side or topdown from the agent (do not ask VLM how to grasp, and do not switch modes after a miss)",
         }
 
-    def plan_grasp(self, query=None, object_id=None, refresh=True):
-        """只规划不运动：detect_scene（可选）+ VLM 路点。"""
-        from .camera_snap import draw_boxes_b64
-        from .vlm import VisionLLM
-
+    def plan_grasp(
+        self,
+        query=None,
+        object_id=None,
+        refresh=True,
+        mode=None,
+        x=None,
+        y=None,
+        z=None,
+    ):
+        """检测 3D + LLM/VLM 的 mode，运动学生成路点。"""
         objects = []
         scene = None
         if refresh or not self.perception.cached_objects(max_age=3.0):
             scene = self.perception.detect_scene()
             if not scene.get("ok") and not scene.get("objects"):
-                return {
-                    "ok": False,
-                    "error": scene.get("error") or "detect_scene failed",
-                    "scene": scene,
-                    "stage": "detect",
-                }
-            objects = scene.get("objects") or []
+                if x is None or y is None or z is None:
+                    return {
+                        "ok": False,
+                        "error": scene.get("error") or "detect_scene failed",
+                        "scene": scene,
+                        "stage": "detect",
+                    }
+                objects = []
+            else:
+                objects = self.perception.cached_objects(max_age=5.0) or scene.get("objects") or []
         else:
             objects = self.perception.cached_objects(max_age=3.0)
 
         target = self.perception.match_object(query=query, object_id=object_id, max_age=5.0)
         if target is None and objects:
             if object_id is not None or query:
-                return {
-                    "ok": False,
-                    "error": "no object matching query={!r} id={}".format(query, object_id),
-                    "objects": objects,
-                    "stage": "match",
-                }
-            target = objects[0]
+                if x is None or y is None or z is None:
+                    return {
+                        "ok": False,
+                        "error": "no object matching query={!r} id={}".format(query, object_id),
+                        "objects": objects,
+                        "stage": "match",
+                    }
+            else:
+                target = objects[0]
+        if target is None and x is not None and y is not None and z is not None:
+            target = {
+                "id": object_id if object_id is not None else 0,
+                "label": query or "object",
+                "x": float(x),
+                "y": float(y),
+                "z": float(z),
+                "grasp_part": True,
+            }
         if target is None:
             return {"ok": False, "error": "no objects in scene", "stage": "match"}
 
-        snap = self.perception.last_snap(max_age=10.0)
-        jpeg = None
-        if snap and snap.get("bgr") is not None:
-            jpeg = draw_boxes_b64(snap["bgr"], objects)
-        if not jpeg and snap:
-            jpeg = snap.get("jpeg_b64")
+        target = dict(target)
+        if x is not None and y is not None and z is not None:
+            target["x"] = float(x)
+            target["y"] = float(y)
+            target["z"] = float(z)
+            target["grasp_part"] = True
 
-        plan = None
-        if jpeg:
-            try:
-                vlm = VisionLLM(self.cfg.vision_llm or {})
-                plan = vlm.plan_grasp(
-                    jpeg,
-                    objects,
-                    query=query or target.get("label") or "",
-                    ee_xyz=self._ee_xyz(),
-                    workspace=self.cfg.workspace or {},
-                    object_id=int(target.get("id", 0)),
-                )
-            except Exception as e:
-                plan = {"ok": False, "error": "VLM plan failed: {}".format(e)}
+        resolved = self._resolve_grasp_mode(target, objects, query=query, mode=mode)
+        if not resolved.get("ok"):
+            resolved["stage"] = "mode"
+            resolved["object"] = target
+            return resolved
 
-        if not plan or not plan.get("ok"):
-            fb = self._fallback_plan(target, objects)
-            if plan and plan.get("error"):
-                fb["vlm_error"] = plan.get("error")
-            return self._normalize_plan_mode(fb)
-
+        out = self._geometric_grasp_plan(target, objects, mode=resolved["mode"])
+        if not out.get("ok"):
+            out["stage"] = "plan"
+            return out
+        out["mode_source"] = resolved.get("source")
+        if resolved.get("rationale"):
+            out["rationale"] = resolved.get("rationale")
         for key in ("approach", "grasp"):
-            pose = plan[key]
+            pose = out[key]
             ok, err = self._check_workspace(pose["x"], pose["y"], pose["z"])
             if not ok:
                 return {
                     "ok": False,
                     "error": "{} out of workspace: {}".format(key, err),
-                    "plan": plan,
+                    "plan": out,
                     "stage": "plan",
                 }
-
-        out = {
-            "ok": True,
-            "object": target,
-            "objects": objects,
-            "approach": plan["approach"],
-            "grasp": plan["grasp"],
-            "gripper_open": plan.get("gripper_open", 0.06),
-            "lift_z": plan.get("lift_z", 0.08),
-            "rationale": plan.get("rationale"),
-            "mode": plan.get("mode"),
-            "scene": {"ok": True, "count": len(objects)} if scene is None else {
-                "ok": scene.get("ok"),
-                "count": scene.get("count"),
-            },
-            "message": "planned grasp for '{}'".format(target.get("label")),
+        out["scene"] = {"ok": True, "count": len(objects)} if scene is None else {
+            "ok": scene.get("ok"),
+            "count": scene.get("count"),
         }
-        # 目标不可靠时仍返回计划，但带警告；执行前 grasp_object 会优先换视角
-        if target.get("clipped_top") or target.get("z_repaired") or not target.get("reliable", True):
-            out["warning"] = target.get("view_hint") or "detection unreliable; prefer another watch pose"
+        if target.get("z_repaired") or not target.get("reliable", True):
+            out["warning"] = target.get("view_hint") or "detection z repaired; 3D may be off"
             out["unreliable_target"] = True
-        return self._normalize_plan_mode(out)
+        return out
 
     def _refine_grasp_at_approach(self, plan, query=None):
-        """接近点到位后：再 detect_scene + VLM，精修 grasp 再下探。"""
-        from .camera_snap import draw_boxes_b64
-        from .vlm import VisionLLM, match_object
+        """接近点到位后重测抓取部位 3D，保持原 mode 与几何姿态。"""
+        from .vlm import match_object
 
         vcfg = self.cfg.vision_llm or {}
         if not vcfg.get("refine_at_approach", True):
@@ -1019,128 +1067,271 @@ class Skills:
         if settle > 0:
             cancel_sleep(settle)
 
-        scene = self.perception.detect_scene()
-        objects = scene.get("objects") or []
-        if not objects:
-            return {
-                "ok": False,
-                "error": scene.get("error") or "refine detect_scene found no objects",
-                "scene": {"ok": scene.get("ok"), "count": scene.get("count"), "error": scene.get("error")},
-            }
+        target = plan.get("object") or {}
+        oid = target.get("id")
+        label = target.get("label") or target.get("class_name")
+        part_hint = target.get("part") or (plan.get("grasp_part") or {}).get("part")
+        matched = None
+        objects = []
+        source = "geo_refine"
 
-        target = plan.get("object")
-        oid = None if not target else target.get("id")
-        label = None if not target else (target.get("label") or target.get("class_name"))
-        matched = match_object(
-            objects,
-            query=query or label,
-            object_id=oid if oid is not None else None,
-        )
-        if matched is None and target is not None and hasattr(self.perception, "closest_object"):
-            matched = self.perception.closest_object(
-                [target["x"], target["y"], target["z"]],
-                max_age=3.0,
-                max_dist=0.20,
+        if hasattr(self.perception, "propose_grasp_part"):
+            part = self.perception.propose_grasp_part(
+                query=query or label,
+                object_id=oid,
+                refresh=True,
+                part_hint=part_hint,
+                gripper=self._live_gripper(),
             )
+            if part.get("ok") and part.get("found"):
+                matched = dict(target)
+                matched.update({
+                    "x": part["x"], "y": part["y"], "z": part["z"],
+                    "bbox_xyxy": part.get("bbox_xyxy"),
+                    "grasp_part": True,
+                    "part": part.get("part") or part_hint,
+                    "part_label": part.get("part_label"),
+                    "label": part.get("object_label") or matched.get("label") or label,
+                })
+                objects = self.perception.cached_objects(max_age=5.0) or [matched]
+                source = "grasp_part_refine"
+
         if matched is None:
-            matched = objects[0]
-
-        snap = self.perception.last_snap(max_age=5.0)
-        jpeg = None
-        if snap and snap.get("bgr") is not None:
-            jpeg = draw_boxes_b64(snap["bgr"], objects)
-        if not jpeg and snap:
-            jpeg = snap.get("jpeg_b64") or None
-            if jpeg == "":
-                jpeg = None
-
-        prior = dict(plan.get("grasp") or {})
-        prior["mode"] = plan.get("mode") or prior.get("mode")
-        max_shift = float(vcfg.get("refine_max_shift_m", 0.08))
-
-        # 几何锚点：接近位新测 3D
-        geo_grasp = dict(prior)
-        geo_grasp["x"] = float(matched["x"])
-        geo_grasp["y"] = float(matched["y"])
-        geo_grasp["z"] = float(matched["z"])
-        geo_grasp["mode"] = prior.get("mode") or plan.get("mode") or "side"
-
-        refined = None
-        if jpeg:
-            try:
-                vlm = VisionLLM(vcfg)
-                refined = vlm.refine_grasp(
-                    jpeg,
-                    objects,
-                    query=query or label or "",
-                    ee_xyz=self._ee_xyz(),
-                    prior_grasp=prior,
-                    mode=plan.get("mode"),
-                    object_id=matched.get("id"),
-                    max_shift_m=max_shift,
+            scene = self.perception.detect_scene()
+            objects = scene.get("objects") or []
+            if not objects:
+                return {
+                    "ok": False,
+                    "error": scene.get("error") or "refine detect_scene found no objects",
+                    "scene": {"ok": scene.get("ok"), "count": scene.get("count"), "error": scene.get("error")},
+                }
+            matched = match_object(
+                objects,
+                query=query or label,
+                object_id=oid if oid is not None else None,
+            )
+            if matched is None and target and hasattr(self.perception, "closest_object"):
+                matched = self.perception.closest_object(
+                    [target["x"], target["y"], target["z"]],
+                    max_age=3.0,
+                    max_dist=0.20,
                 )
-            except Exception as e:
-                refined = {"ok": False, "error": "VLM refine failed: {}".format(e)}
-        else:
-            refined = {"ok": False, "error": "no image for VLM refine, use geo"}
+            if matched is None:
+                matched = objects[0]
 
-        if refined and refined.get("ok"):
-            grasp = refined["grasp"]
-            blend = float(vcfg.get("refine_blend_measured", 0.7))
-            grasp["x"] = (1.0 - blend) * float(grasp["x"]) + blend * float(matched["x"])
-            grasp["y"] = (1.0 - blend) * float(grasp["y"]) + blend * float(matched["y"])
-            grasp["z"] = (1.0 - blend) * float(grasp["z"]) + blend * float(matched["z"])
-            ok, err = self._check_workspace(grasp["x"], grasp["y"], grasp["z"])
-            if not ok:
-                return {"ok": False, "error": "refined grasp OOW: {}".format(err), "grasp": grasp}
-            return {
-                "ok": True,
-                "grasp": grasp,
-                "object": matched,
-                "gripper_open": refined.get("gripper_open"),
-                "lift_z": refined.get("lift_z"),
-                "rationale": refined.get("rationale"),
-                "mode": refined.get("mode") or plan.get("mode"),
-                "source": "vlm_refine",
-                "scene_count": len(objects),
-            }
-
-        ok, err = self._check_workspace(geo_grasp["x"], geo_grasp["y"], geo_grasp["z"])
-        if not ok:
+        rebuilt = self._geometric_grasp_plan(
+            matched, objects, prior=plan, mode=plan.get("mode"),
+        )
+        if not rebuilt.get("ok"):
             return {
                 "ok": False,
-                "error": "geo refine OOW: {}".format(err),
-                "vlm_error": (refined or {}).get("error"),
+                "error": rebuilt.get("error") or "geo refine missing mode",
+                "source": source,
             }
+        rebuilt["mode"] = plan.get("mode") or rebuilt.get("mode")
+        rebuilt["grasp"]["mode"] = rebuilt["mode"]
+        prior = plan.get("grasp") or {}
+        yaw_off = float(
+            prior.get("yaw_offset")
+            or (plan.get("approach") or {}).get("yaw_offset")
+            or 0.0
+        )
+        tilt = float(
+            prior.get("tilt_rad")
+            or (plan.get("approach") or {}).get("tilt_rad")
+            or 0.0
+        )
+        rebuilt["grasp"]["yaw_offset"] = yaw_off
+        rebuilt["grasp"]["tilt_rad"] = tilt
+        long_axis = (
+            rebuilt["grasp"].get("long_axis_xy")
+            or (matched or {}).get("long_axis_xy")
+            or prior.get("long_axis_xy")
+        )
+        rebuilt["grasp"]["long_axis_xy"] = long_axis
+        rpy = self._geometric_rpy(
+            rebuilt["mode"],
+            [rebuilt["grasp"]["x"], rebuilt["grasp"]["y"], rebuilt["grasp"]["z"]],
+            yaw_offset=yaw_off,
+            tilt_rad=tilt,
+            long_axis_xy=long_axis,
+        )
+        rebuilt["grasp"]["roll"], rebuilt["grasp"]["pitch"], rebuilt["grasp"]["yaw"] = rpy
+
+        max_shift = float(vcfg.get("refine_max_shift_m", 0.08))
+        if prior and "x" in prior:
+            dx = rebuilt["grasp"]["x"] - float(prior["x"])
+            dy = rebuilt["grasp"]["y"] - float(prior["y"])
+            dz = rebuilt["grasp"]["z"] - float(prior["z"])
+            shift = (dx * dx + dy * dy + dz * dz) ** 0.5
+            if shift > max_shift:
+                return {
+                    "ok": False,
+                    "error": "refine shift {:.3f}m > {:.3f}m, keep prior".format(shift, max_shift),
+                    "shift_m": round(shift, 4),
+                    "source": source,
+                }
+
+        ok, err = self._check_workspace(
+            rebuilt["grasp"]["x"], rebuilt["grasp"]["y"], rebuilt["grasp"]["z"]
+        )
+        if not ok:
+            return {"ok": False, "error": "geo refine OOW: {}".format(err), "source": source}
         return {
             "ok": True,
-            "grasp": geo_grasp,
+            "grasp": rebuilt["grasp"],
             "object": matched,
-            "rationale": "geo refine from re-detect (VLM: {})".format(
-                (refined or {}).get("error") or "n/a"
+            "rationale": (
+                "refine grasp part 3D"
+                if source == "grasp_part_refine"
+                else "geo refine from re-detect 3D"
             ),
-            "mode": geo_grasp.get("mode"),
-            "source": "geo_refine",
-            "vlm_error": (refined or {}).get("error"),
+            "mode": rebuilt["mode"],
+            "source": source,
             "scene_count": len(objects),
         }
 
+    def _relax_topdown_approach(self, plan):
+        """顶抓接近 IK 失败：内收/降高/换腕偏航/略倾斜，仍从上往下，不改侧抓。"""
+        approach = dict(plan.get("approach") or {})
+        grasp = dict(plan.get("grasp") or {})
+        try:
+            ax = float(approach["x"])
+            ay = float(approach["y"])
+            az = float(approach["z"])
+        except Exception:
+            return []
+        gz = float(grasp.get("z", az - 0.12))
+        xy = math.sqrt(ax * ax + ay * ay)
+        variants = []
+
+        def add(x, y, z, yaw_offset=0.0, tilt_rad=0.0, tag=""):
+            v = dict(approach)
+            v.update({
+                "x": float(x), "y": float(y), "z": float(z),
+                "mode": "topdown",
+                "yaw_offset": float(yaw_offset),
+                "tilt_rad": float(tilt_rad),
+                "variant": tag,
+            })
+            variants.append(v)
+
+        add(ax, ay, gz + 0.08, 0.0, 0.0, "lower_8cm")
+        if xy > 0.22:
+            s = max(0.18, xy - 0.05) / xy
+            add(ax * s, ay * s, az, 0.0, 0.0, "in_5cm")
+            add(ax * s, ay * s, gz + 0.08, 0.0, 0.0, "in_5cm_lower")
+            s2 = max(0.18, xy - 0.08) / xy
+            add(ax * s2, ay * s2, gz + 0.10, 0.0, 0.0, "in_8cm")
+        for yaw in (math.pi / 2.0, -math.pi / 2.0):
+            add(ax, ay, az, yaw, 0.0, "yaw")
+            if xy > 0.22:
+                s = max(0.18, xy - 0.05) / xy
+                add(ax * s, ay * s, gz + 0.08, yaw, 0.0, "in_yaw")
+        for tilt in (0.35, 0.55):
+            add(ax, ay, az, 0.0, tilt, "tilt_{:.0f}deg".format(tilt * 180.0 / math.pi))
+            if xy > 0.22:
+                s = max(0.18, xy - 0.06) / xy
+                add(ax * s, ay * s, gz + 0.08, 0.0, tilt, "in_tilt")
+        return variants
+
+    def _relax_side_approach(self, plan):
+        """侧抓接近 IK 失败：抬高接近点、夹爪略抬头。不改成顶抓。"""
+        approach = dict(plan.get("approach") or {})
+        try:
+            ax = float(approach["x"])
+            ay = float(approach["y"])
+            az = float(approach["z"])
+        except Exception:
+            return []
+        variants = []
+
+        def add(x, y, z, tilt_rad=0.0, tag=""):
+            v = dict(approach)
+            v.update({
+                "x": float(x), "y": float(y), "z": float(z),
+                "mode": "side",
+                "tilt_rad": float(tilt_rad),
+                "variant": tag,
+            })
+            variants.append(v)
+
+        add(ax, ay, az + 0.05, 0.0, "up_5cm")
+        add(ax, ay, az + 0.08, -0.18, "up_8cm_pitch")
+        for tilt in (-0.18, -0.30):
+            add(ax, ay, az, tilt, "pitch_{:.0f}deg".format(tilt * 180.0 / math.pi))
+        xy = math.sqrt(ax * ax + ay * ay)
+        if xy > 0.25:
+            s = max(0.20, xy - 0.04) / xy
+            add(ax * s, ay * s, az + 0.05, -0.18, "closer_up")
+        return variants
+
     def _execute_vlm_plan(self, plan, max_velocity=None, query=None):
-        """approach →（接近位再调 VLM 精修）→ grasp → close → lift。"""
+        """approach（关节）→ 重测 3D → grasp（直线）→ close → lift。"""
         plan = self._normalize_plan_mode(plan)
+        if not plan.get("ok"):
+            plan["stage"] = "plan"
+            return plan
         vel = max_velocity
         if vel is None:
             vel = float(self.cfg.motion.get("default_joint_velocity", 0.5))
         open_w = float(plan.get("gripper_open", 0.06))
         open_w = max(0.0, min(float(self.cfg.gripper.get("max", 0.07)), open_w))
+        pos_a, rot_a = self._ik_tols("approach")
+        pos_g, rot_g = self._ik_tols("grasp")
 
         self.robot.set_gripper(open_w, wait=False)
         time.sleep(0.25)
 
-        approach = self._move_to_pose_rpy(plan["approach"], max_velocity=vel)
+        approach = self._move_to_pose_rpy(
+            plan["approach"], max_velocity=vel, pos_tol=pos_a, rot_tol=rot_a,
+        )
+        if not approach.get("ok") and (plan.get("mode") or "") in ("top", "topdown"):
+            for variant in self._relax_topdown_approach(plan):
+                print("[grasp] retry topdown approach {}".format(variant.get("variant")))
+                trial = self._move_to_pose_rpy(
+                    variant, max_velocity=vel, pos_tol=pos_a, rot_tol=rot_a,
+                )
+                if trial.get("ok"):
+                    approach = trial
+                    plan = dict(plan)
+                    plan["approach"] = variant
+                    grasp_pose = dict(plan.get("grasp") or {})
+                    grasp_pose["mode"] = "topdown"
+                    grasp_pose["yaw_offset"] = variant.get("yaw_offset", 0.0)
+                    grasp_pose["tilt_rad"] = variant.get("tilt_rad", 0.0)
+                    plan["grasp"] = grasp_pose
+                    plan["mode"] = "topdown"
+                    break
+                approach = trial
+        if not approach.get("ok") and (plan.get("mode") or "") == "side":
+            for variant in self._relax_side_approach(plan):
+                print("[grasp] retry side approach {}".format(variant.get("variant")))
+                trial = self._move_to_pose_rpy(
+                    variant, max_velocity=vel, pos_tol=pos_a, rot_tol=rot_a,
+                )
+                if trial.get("ok"):
+                    approach = trial
+                    plan = dict(plan)
+                    plan["approach"] = variant
+                    grasp_pose = dict(plan.get("grasp") or {})
+                    grasp_pose["mode"] = "side"
+                    grasp_pose["tilt_rad"] = variant.get("tilt_rad", 0.0)
+                    plan["grasp"] = grasp_pose
+                    break
+                approach = trial
         if not approach.get("ok"):
             approach["stage"] = "approach"
+            approach["hint"] = self._keep_mode_hint(plan.get("mode"), approach.get("ik"))
             return approach
+
+        approach_tilt = (approach.get("target") or {}).get("tilt_rad")
+        if approach_tilt:
+            plan = dict(plan)
+            plan["approach"] = dict(plan.get("approach") or {})
+            plan["grasp"] = dict(plan.get("grasp") or {})
+            plan["approach"]["tilt_rad"] = approach_tilt
+            plan["grasp"]["tilt_rad"] = approach_tilt
 
         prior_grasp = dict(plan.get("grasp") or {})
         refine = self._refine_grasp_at_approach(plan, query=query)
@@ -1149,15 +1340,11 @@ class Skills:
             plan["grasp"] = refine["grasp"]
             if refine.get("object"):
                 plan["object"] = refine["object"]
-            if refine.get("gripper_open") is not None:
-                open_w = float(refine["gripper_open"])
-                open_w = max(0.0, min(float(self.cfg.gripper.get("max", 0.07)), open_w))
-                self.robot.set_gripper(open_w, wait=False)
-            if refine.get("lift_z") is not None:
-                plan["lift_z"] = refine["lift_z"]
             if refine.get("mode"):
                 plan["mode"] = refine["mode"]
                 plan["grasp"]["mode"] = refine["mode"]
+            if approach_tilt:
+                plan["grasp"]["tilt_rad"] = approach_tilt
             print(
                 "[grasp] refined at approach via {}: "
                 "grasp=({:.3f},{:.3f},{:.3f}) {}".format(
@@ -1173,7 +1360,13 @@ class Skills:
                 )
             )
 
-        grasp = self._move_to_pose_rpy(plan["grasp"], max_velocity=vel)
+        grasp = self._move_to_pose_rpy(
+            plan["grasp"],
+            max_velocity=vel,
+            linear=True,
+            pos_tol=pos_g,
+            rot_tol=rot_g,
+        )
         if not grasp.get("ok"):
             grasp["stage"] = "grasp_move"
             grasp["approach"] = approach.get("target")
@@ -1182,6 +1375,7 @@ class Skills:
                 "error": refine.get("error"),
                 "source": refine.get("source"),
             }
+            grasp["hint"] = self._keep_mode_hint(plan.get("mode"), grasp.get("ik"))
             return grasp
 
         self.robot.close_gripper(wait=False)
@@ -1198,11 +1392,13 @@ class Skills:
             z_ceil = float((self.cfg.workspace or {}).get("z_ceil", 0.45))
             lift_pose["z"] = min(lift_pose["z"], z_ceil)
             self._persist_grasp([g["x"], g["y"], g["z"]])
-            lift_moved = self._move_to_pose_rpy(lift_pose, max_velocity=vel)
+            lift_moved = self._move_to_pose_rpy(
+                lift_pose, max_velocity=vel, pos_tol=pos_a, rot_tol=rot_a,
+            )
             if not lift_moved.get("ok"):
                 lift_moved = {"ok": False, "error": lift_moved.get("error"), "skipped": False}
 
-        return {
+        out = {
             "ok": success,
             "message": "grasp success" if success else "grasp failed: {}".format(est.get("reason")),
             "holding": est,
@@ -1214,17 +1410,31 @@ class Skills:
                 "source": refine.get("source"),
                 "rationale": refine.get("rationale"),
                 "error": refine.get("error"),
-                "vlm_error": refine.get("vlm_error"),
                 "object": refine.get("object"),
             },
             "lift": lift_moved,
             "stage": "done",
             "object": plan.get("object"),
             "rationale": plan.get("rationale"),
+            "mode": plan.get("mode"),
         }
+        if not success:
+            out["hint"] = self._keep_mode_hint(plan.get("mode"), out.get("ik"))
+        return out
 
-    def grasp_object(self, query=None, object_id=None, search=True, max_velocity=None, near_xyz=None):
-        """通用抓取：检测 → VLM 路点 → 执行；失败则后退重拍再规划。"""
+    def grasp_object(
+        self,
+        query=None,
+        object_id=None,
+        search=True,
+        max_velocity=None,
+        near_xyz=None,
+        mode=None,
+        x=None,
+        y=None,
+        z=None,
+    ):
+        """检测 3D → LLM/VLM 定 mode/抓点 → 接近后重测 → 直线合爪。"""
         vcfg = self.cfg.vision_llm or {}
         max_attempts = int(vcfg.get("max_grasp_attempts", 2))
         attempts = []
@@ -1233,6 +1443,73 @@ class Skills:
         if near_xyz is not None:
             extra["redirected_from"] = "grasp_object_at"
             extra["near_xyz"] = [float(v) for v in near_xyz[:3]]
+        if mode:
+            extra["requested_mode"] = str(mode)
+
+        xyz_given = x is not None and y is not None and z is not None
+        if (not xyz_given) and hasattr(self.perception, "propose_grasp_part"):
+            part = self.perception.propose_grasp_part(
+                query=query, object_id=object_id, refresh=True,
+                gripper=self._live_gripper(),
+            )
+            extra["grasp_part"] = {
+                "ok": part.get("ok"),
+                "found": part.get("found"),
+                "part": part.get("part"),
+                "part_label": part.get("part_label"),
+                "bbox_xyxy": part.get("bbox_xyxy"),
+                "x": part.get("x"),
+                "y": part.get("y"),
+                "z": part.get("z"),
+                "why": part.get("why"),
+                "thickness_est_m": part.get("thickness_est_m"),
+                "fit": part.get("fit"),
+                "gripper": part.get("gripper"),
+                "error": part.get("error") or part.get("reason"),
+            }
+            if part.get("ok") and part.get("found"):
+                x, y, z = part["x"], part["y"], part["z"]
+                xyz_given = True
+                if part.get("object_id") is not None:
+                    object_id = part.get("object_id")
+            elif search and not (part.get("ok") and part.get("found")):
+                found = self.search_objects(query=query, max_velocity=max_velocity)
+                extra["search"] = {
+                    "ok": found.get("ok"),
+                    "found": found.get("found"),
+                    "pose": found.get("pose"),
+                    "tried": found.get("tried"),
+                }
+                if found.get("ok"):
+                    matched_found = found.get("object")
+                    found_at = found.get("pose")
+                    object_id = matched_found.get("id") if matched_found else object_id
+                    part = self.perception.propose_grasp_part(
+                        query=query, object_id=object_id, refresh=True,
+                        gripper=self._live_gripper(),
+                    )
+                    extra["grasp_part"] = {
+                        "ok": part.get("ok"),
+                        "found": part.get("found"),
+                        "part": part.get("part"),
+                        "part_label": part.get("part_label"),
+                        "bbox_xyxy": part.get("bbox_xyxy"),
+                        "x": part.get("x"),
+                        "y": part.get("y"),
+                        "z": part.get("z"),
+                        "why": part.get("why"),
+                        "thickness_est_m": part.get("thickness_est_m"),
+                        "fit": part.get("fit"),
+                        "gripper": part.get("gripper"),
+                        "error": part.get("error") or part.get("reason"),
+                    }
+                    if part.get("ok") and part.get("found"):
+                        x, y, z = part["x"], part["y"], part["z"]
+                        xyz_given = True
+                elif not found.get("ok"):
+                    found["stage"] = "search"
+                    found.update(extra)
+                    return found
 
         objects = self.perception.cached_objects(max_age=2.5) if hasattr(self.perception, "cached_objects") else []
         matched = None
@@ -1243,25 +1520,19 @@ class Skills:
         if objects and matched is None:
             matched = self.perception.match_object(query=query, object_id=object_id, max_age=2.5)
 
-        # 贴顶裁切 / z 修补 → 强制换观察位再抓
-        need_better_view = bool(
-            matched
-            and (
-                matched.get("clipped_top")
-                or matched.get("z_repaired")
-                or matched.get("reliable") is False
-            )
-        )
+        # xy 出工作空间才换观察位；部位 xyz 已给定则不再扫视
+        need_better_view = bool((not xyz_given) and matched and matched.get("reliable") is False)
         if need_better_view:
             print(
-                "[grasp] target unreliable (clipped_top={}, z_repaired={}), searching better view".format(
-                    matched.get("clipped_top"), matched.get("z_repaired")
+                "[grasp] target xy unreliable, searching better view (z_repaired={})".format(
+                    matched.get("z_repaired")
                 )
             )
             matched = None
             search = True
 
-        if matched is None and search:
+        already_searched = "search" in extra
+        if (not xyz_given) and (not already_searched) and matched is None and search:
             found = self.search_objects(query=query, max_velocity=max_velocity)
             extra["search"] = {
                 "ok": found.get("ok"),
@@ -1275,7 +1546,7 @@ class Skills:
             matched = found.get("object")
             found_at = found.get("pose")
             object_id = matched.get("id") if matched else object_id
-        elif matched is None:
+        elif (not xyz_given) and matched is None:
             scene = self.perception.detect_scene()
             extra["scene"] = {"ok": scene.get("ok"), "count": scene.get("count")}
             if near_xyz is not None and hasattr(self.perception, "closest_object"):
@@ -1295,7 +1566,15 @@ class Skills:
         for i in range(max(1, max_attempts)):
             raise_if_cancelled()
             refresh = i > 0 or not self.perception.cached_objects(max_age=2.0)
-            plan = self.plan_grasp(query=query, object_id=object_id, refresh=refresh)
+            plan = self.plan_grasp(
+                query=query,
+                object_id=object_id,
+                refresh=refresh,
+                mode=mode,
+                x=x,
+                y=y,
+                z=z,
+            )
             plan_summary = {
                 "attempt": i + 1,
                 "ok": plan.get("ok"),
@@ -1308,6 +1587,13 @@ class Skills:
                 attempts.append(plan_summary)
                 last = plan
                 continue
+            if extra.get("grasp_part"):
+                plan["grasp_part"] = extra["grasp_part"]
+                if plan.get("object"):
+                    plan["object"] = dict(plan["object"])
+                    plan["object"]["grasp_part"] = True
+                    plan["object"]["part"] = extra["grasp_part"].get("part")
+                    plan["object"]["part_label"] = extra["grasp_part"].get("part_label")
             if plan.get("object"):
                 object_id = plan["object"].get("id", object_id)
             executed = self._execute_vlm_plan(plan, max_velocity=max_velocity, query=query)
@@ -1341,6 +1627,11 @@ class Skills:
             last = {"ok": False, "error": "grasp not attempted", "stage": "grasp"}
         last["attempts"] = attempts
         last.update(extra)
+        if not last.get("ok") and not last.get("hint"):
+            last["hint"] = self._keep_mode_hint(
+                last.get("mode") or extra.get("requested_mode") or mode,
+                last.get("ik"),
+            )
         return last
 
     def _grasp_state_path(self):
@@ -1500,18 +1791,22 @@ class Skills:
         if g <= empty_closed:
             return _pack(False, "high", "gripper fully closed (empty)")
 
-        if cmd is not None and float(cmd) <= 0.01:
+        # 指令全开但开度没到位：常见于中途取消/插值未完成，不能当成夹着
+        if cmd is not None and float(cmd) <= 0.01 and g > empty_closed:
             votes.append("close_stalled")
-        if cmd is not None and float(cmd) >= 0.06:
-            votes.append("open_stalled")
         if effort >= effort_min:
             votes.append("effort")
 
         if votes:
             return _pack(
                 True,
-                "high" if len(votes) >= 2 else "medium",
+                "high" if ("bottle_at_ee" in votes or len(votes) >= 2) else "medium",
                 ",".join(votes) + " (no 3D bottle at gripper; likely held/occluded)",
+            )
+        if cmd is not None and float(cmd) >= 0.06 and g < open_pos:
+            return _pack(
+                False, "high",
+                "open cmd not reached (gripper {:.3f} vs cmd {}, empty)".format(g, cmd),
             )
         return _pack(
             False, "low",
@@ -1531,7 +1826,7 @@ class Skills:
         hint = (
             "夹着物体。用户要递过来用 grasp_and_handover（跳过搜索）或 handover_to_hand。"
             if holding else
-            "没夹着。桌上有物体时用 detect_scene / grasp_object；要瓶子也可用 grasp_and_handover。"
+            "没夹着。桌上有物体时用 propose_grasp_part / grasp_object；要瓶子也可用 grasp_and_handover。"
         )
         return {
             "ok": bool(state.get("ok")),
@@ -1614,7 +1909,7 @@ class Skills:
         if holding:
             out["holding_hint"] = (
                 "程序判断夹爪里有东西（{}，confidence={}）。"
-                "不要根据开度反驳。用户要瓶子用 grasp_and_handover 或 handover_to_hand。"
+                "若用户说没夹着，以用户为准去桌上抓。"
             ).format(est.get("reason"), est.get("confidence"))
         else:
             out["holding_hint"] = (

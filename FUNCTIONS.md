@@ -62,13 +62,14 @@ IK 注意：ikpy 链长度为 9，`joint_angles[1:7]` 才是 6 轴。
 | 节点 / 模块 | 话题 / API | Agent |
 |---|---|---|
 | `detector_mdepth.py` | `/all_detected_objects` JSON | `detect_bottles`（回退） |
-| `camera_snap` + Qwen-VL | 腕部 RGB-D + 视觉 API | `detect_scene` |
-| `vlm.plan_grasp` | 接近/抓取路点 JSON | `plan_grasp` / `grasp_object` |
+| `camera_snap` + Qwen-VL | 腕部 RGB-D + 视觉 API | `detect_scene` / `propose_grasp_part` |
+| `vlm.propose_grasp_part` | 抓取部位 bbox → 深度+TF xyz | `propose_grasp_part` / `grasp_object` |
 | `hand_detector.py` | `/hands_positions` | `detect_hands` |
 | `hand_detector_3.py` | `/hands_positions_3` | 合并进 `detect_hands` |
 
-`detect_scene`：VLM 出 label + 2D bbox，深度中值 + TF 得到 `robot_base_link` xyz。  
-`grasp_object`：VLM 输出 approach/grasp 的 xyz+rpy，IK 执行；不再固定径向侧抓。
+`detect_scene`：VLM 出整物 label + 2D bbox，深度中值 + TF 得到 `robot_base_link` xyz。  
+`propose_grasp_part`：VLM 标出夹爪应捏的部位 bbox，反投影成抓点 xyz。  
+`grasp_object`：用部位 xyz + LLM 给的 mode 做几何接近/抓取。
 
 JSON 字段（旧 YOLO）：`bottles[].position_robot_base_link.{x,y,z}`、`confidence`。
 
