@@ -26,10 +26,15 @@ class ArmConfig:
     handover: dict = field(default_factory=dict)
     loop: dict = field(default_factory=dict)
     grasp_retry: dict = field(default_factory=dict)
+    recording: dict = field(default_factory=dict)
 
     @property
     def home(self):
         return list(self.named_poses.get("home", [0.0] * 6))
+
+    def use_vlm(self) -> bool:
+        """Qwen-VL 场景检测。默认 False，走 detector_mdepth YOLO。"""
+        return bool((self.vision_llm or {}).get("enabled", False))
 
 
 def load_config(path: str = None) -> ArmConfig:
@@ -52,4 +57,5 @@ def load_config(path: str = None) -> ArmConfig:
         handover=raw.get("handover", {}),
         loop=raw.get("loop", {}),
         grasp_retry=raw.get("grasp_retry", {}),
+        recording=raw.get("recording", {}),
     )

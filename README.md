@@ -39,6 +39,10 @@ ArmAgent/
   scripts/list_tools.py
   scripts/chat.py
   scripts/view_cameras.py
+  Lingbot-VA/              # 真机推理客户端（连 GPU websocket server）
+    arm_client.py
+    websocket_client_policy.py
+    msgpack_numpy.py
   FUNCTIONS.md             # robot_ws 原函数 ↔ Agent 工具对照
 ```
 
@@ -101,13 +105,13 @@ runtime.py  ArmRuntime
 
 LLM 侧约定：
 
-- 抓任意物体：`propose_grasp_part(query=...)`（VLM 按夹爪开度选能夹住的部位 box + xyz）→ `grasp_object(mode, x,y,z)`
-- 视野没有目标：`search_objects(query=...)` 扫视观察位，再 `propose_grasp_part`
-- 找瓶、抓瓶（兼容）：`search_bottle` / `grasp_detected_bottle` / `grasp_and_handover`（内部已走通用 VLM 抓取）
-- 「把东西/瓶子给我」：已夹着用 `handover_to_hand`，否则 `grasp_and_handover` 或先 `grasp_object` 再递
+- 抓瓶子：`detect_bottles` / `search_bottle` → `grasp_detected_bottle`（腕部 YOLO 3D + 几何抓取）
+- 视野没有瓶子：`search_bottle` 扫视观察位
+- 抓任意物体 / VLM：把 `config.yaml` 里 `vision_llm.enabled` 设为 `true` 后再用 `propose_grasp_part` → `grasp_object`
+- 「把东西/瓶子给我」：已夹着用 `handover_to_hand`，否则 `grasp_and_handover`
 - `get_robot_state` 里 `connected=false` 时，全零关节是软件默认值，不是机械臂真在 home
 
-视觉模型与对话模型分离：对话用 `llm`（DeepSeek）；看图用 `vision_llm`（Qwen-VL，需 `DASHSCOPE_API_KEY`）。
+默认感知是腕部 YOLO（`detector_mdepth` → `/all_detected_objects`）。对话仍用 `llm`（DeepSeek）。只有 `vision_llm.enabled: true` 时才用 Qwen-VL。
 
 完整对照见 [FUNCTIONS.md](FUNCTIONS.md)。
 
@@ -233,6 +237,207 @@ roslaunch graspflow start_detection.launch
 
 
 
+### Agent 采集抓瓶轨迹 → LeRobot
+
+一条轨迹：开始录制 → YOLO 抓瓶 → 回 home → 松手 → 保存。只录两路 RGB（腕部 `color.mp4`、第三人称 `color3.mp4`），保存时自动转 H.264，电脑可直接播放。录制进程未开时 Agent 会自己拉起。
+
+底层用 **IK 栈**（不要用 `start_arm_va_dev.sh` / NN 遥操）。
+
+#### 1. 启动
+
+```bash
+# 终端 A：臂 + 相机 + YOLO 检测
+bash /home/ap/start_arm_dev.sh
+pkill -f planner_flow   # 避免和 Agent 抢臂
+
+# 终端 B：Agent
+cd /home/ap/ArmAgent
+conda activate py38
+source /home/ap/robot_ws/setup.bash
+export ROS_IP=192.168.50.86          # 改成 start_arm_dev.sh 打印的 IP
+export ROS_HOSTNAME=$ROS_IP
+export ROS_MASTER_URI=http://$ROS_IP:11311
+python3 -m arm_agent chat
+```
+
+
+
+#### 2. 采集提示词（原样粘贴）
+
+```
+开始录制，任务是抓起瓶子，然后执行抓取，抓取之后回到home 松手，结束录制
+```
+
+Agent 应按这个顺序调工具：
+
+`start_recording` → `grasp_detected_bottle` → `move_to_named_pose(home)` → `open_gripper` → `save_recording`
+
+失败或不要这段时说「丢弃」，会调 `discard_recording`。不要写成「回到 home 送手」，否则会去等人手。
+
+多采几条就重复粘贴同一句。每条成功保存后会打印两个视频路径。
+
+#### 3. 原始数据
+
+目录：`/home/ap/robot_ws/src/piper_lerobot/raw/<日期>/ep_HHMMSS/`
+
+
+| 文件             | 内容                                         |
+| -------------- | ------------------------------------------ |
+| `color.mp4`    | 腕部 RGB（H.264）                              |
+| `color3.mp4`   | 第三人称 RGB（H.264）                            |
+| `states.jsonl` | 15 Hz：timestamp、qpos[7]、ee_pose[7]、gripper |
+| `meta.json`    | task、fps、length、codec                      |
+
+
+
+
+#### 4. 转成 LeRobot
+
+转换脚本要 **Python 3.10 + lerobot==0.3.3**（不要用 Agent 的 py38）：
+
+```bash
+conda activate <py310环境>    # 已装 lerobot==0.3.3 的环境
+# 若还没有：
+#   pip install lerobot==0.3.3 scipy --no-deps   # 再补齐 opencv / numpy 等依赖
+
+python /home/ap/robot_ws/src/piper_lerobot/scripts/convert_to_lerobot.py \
+  --src /home/ap/robot_ws/src/piper_lerobot/raw \
+  --out /home/ap/robot_ws/src/piper_lerobot/datasets/piper_va \
+  --repo-id local/piper_va \
+  --fps 15
+```
+
+`--src` 会递归收录所有带 `meta.json` + 两路视频的 episode。只转某一天可把 `--src` 改成 `.../raw/20260921`。
+
+输出字段（LingBot-VA / LIBERO 布局）：
+
+
+| LeRobot 字段                  | 来源                                               |
+| --------------------------- | ------------------------------------------------ |
+| `observation.images.image`  | 第三人称 `color3.mp4`                                |
+| `observation.images.image2` | 腕部 `color.mp4`                                   |
+| `observation.state`         | `qpos[7]`                                        |
+| `action`                    | 30 维：EEF xyz+quat + 夹爪（见 `piper_lerobot` README） |
+| `task`                      | `meta.json` 里的任务描述                               |
+
+
+数据集在 `--out` 目录，可直接给 LeRobot 训练用。
+
+下一步（在 GPU 上，不在本 README 展开）：Wan2.2 VAE 抽 `latents/` → 后训练 `lingbot-va-base`。训好后用下面真机客户端跑。
+
+### LingBot-VA 真机推理
+
+本机 **不跑模型**。GPU 上起 websocket server，4060 只拍第三人称图、把 8 维绝对末端指令经 IK 发给臂。
+
+```
+/camera_3 (第三人称 RGB)
+        │
+        ▼
+Lingbot-VA/arm_client.py   ← 本机 py38
+        │  ws://127.0.0.1:29536  (SSH 隧道)
+        ▼
+LingBot-VA server          ← GPU02
+        │  action: xyz+quat+gripper
+        ▼
+execute_eef_action.py → /joint_ctrl /gripper_ctrl
+```
+
+动作约定（与采集 / LeRobot 一致）：
+
+- 相机：`observation.images.image` ← `/camera_3`（不是腕部 `image2`）
+- 指令：8 维绝对末端 `xyz(3) + quat(wxyz)(4) + gripper(1)`，对应 parquet `action` 的 `0–6` 和 `28`，**不是关节角**
+- 夹爪：`0`=开，`1`=关
+- 默认 prompt：`抓瓶回 home 松手`
+- 默认 dry-run；加 `--move` 才真动臂
+
+
+
+#### 1. GPU 上起推理服务
+
+在 GPU02 的 `lingbot-va` 仓库里启动 websocket server，监听本机 `127.0.0.1:29536`（权重目录 `transformer/config.json` 的 `attn_mode` 须为 `"torch"` 或 `"flashattn"`，训练用的 `"flex"` 推理会挂）。
+
+本机 **直连不了** GPU 的 29536（外网不通），用 SSH 本地转发。
+
+#### 2. 本机开 SSH 隧道（单独留一个终端）
+
+```bash
+ssh -N -L 29536:127.0.0.1:29536 zhaojianhua@115.190.73.213
+```
+
+输完密码后终端会一直空白——这是正常的：`-N` 只做端口转发、不开远程 shell。**不要 Ctrl+C**，关掉隧道客户端就连不上。
+
+另开终端确认本机转发口通了：
+
+```bash
+nc -vz 127.0.0.1 29536
+```
+
+
+
+#### 3. 本机起臂 + 相机（IK 栈）
+
+```bash
+bash /home/ap/kill_robot_all.sh    # 先清干净
+bash /home/ap/start_arm_dev.sh
+pkill -f planner_flow              # 别和客户端抢臂
+```
+
+**不要**用 `start_arm_va_dev.sh`（会起 `interactive_piper.py` 遥操，抢 `/joint_ctrl`）。
+
+#### 4. 跑客户端
+
+```bash
+conda activate py38
+source /home/ap/robot_ws/setup.bash
+export ROS_IP=192.168.50.86        # 改成 start_arm_dev.sh 打印的 IP
+export ROS_HOSTNAME=$ROS_IP
+export ROS_MASTER_URI=http://$ROS_IP:11311
+
+cd /home/ap/ArmAgent/Lingbot-VA
+
+# dry-run：只推理、打印指令，臂不动
+python arm_client.py --host 127.0.0.1 --port 29536
+
+# 确认动作合理后再真动臂
+python arm_client.py --host 127.0.0.1 --port 29536 --move
+```
+
+`--host` 必须是 `127.0.0.1`（走隧道），不要填 `115.190.73.213`。
+
+成功时大致会看到：
+
+```
+connecting ws://127.0.0.1:29536 ...
+ws connected, sending reset ...
+reset ok, prompt= 抓瓶回 home 松手
+chunk 0 shape=(8, 4, 4) xyz=(...) grip=... infer_ms=...
+  dry [...]
+```
+
+客户端循环：拍第三人称图 → 推理一个 chunk → 按约 5 Hz 下发/打印指令 → 把关键帧塞回 server 做 KV cache → 下一段。`--max-chunks` 默认 8。
+
+#### 常见问题
+
+
+| 现象                           | 原因 / 处理                                                                                                      |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 输完 SSH 密码后没提示符               | 正常，`-N` 隧道在工作，另开终端跑客户端                                                                                       |
+| `connecting...` 一直卡住         | 以前是本机 `websockets 13.1` 不支持 `ping_interval`，已在 `websocket_client_policy.py` 兼容；仍卡则查 GPU 上 29536 是否在听、隧道是否还活着 |
+| `nc 115.190.73.213 29536` 不通 | 预期如此，必须走 SSH `-L` 转发                                                                                         |
+| `no frame on /camera_3/...`  | 相机没起，或 `ROS_IP` 和 roscore 不一致                                                                                |
+| 臂不动 / 和遥操抢                   | 用 `start_arm_dev.sh`，杀掉 `planner_flow` / `interactive_piper`                                                 |
+
+
+问题1: 24GB卡上推理一次要6-7s，输出16个动作，5Hz，3s左右
+
+问题2: 动作执行过程也会有点卡卡的，因为动作有5Hz，每次固定移动到一个点，PID有超调
+
+问题3:定位不准，因为只用了第三人称视角，瓶子和夹爪位置不重合，对第三人称视角的图片来说，变化不大
+
+问题4:夹爪没有学会开合，一直维持在夹住瓶子的值
+
+
+
 ### 1. 只看工具目录（不需要 ROS / 真机）
 
 ```bash
@@ -332,16 +537,16 @@ python3 -m arm_agent view-cameras --no-window
 对外入口：
 
 
-| 意图       | 工具                      |
-| -------- | ----------------------- |
-| 抓任意物体    | `propose_grasp_part` → `grasp_object` |
-| 只抓桌上的瓶子  | `grasp_detected_bottle` |
-| 已知坐标抓    | `grasp_object_at`       |
-| 抓完再递到手上  | `grasp_and_handover`    |
-| 已经抓住、只要递 | `handover_to_hand`      |
+| 意图         | 工具                                                                     |
+| ---------- | ---------------------------------------------------------------------- |
+| 只抓桌上的瓶子    | `grasp_detected_bottle`（腕部 YOLO）                                       |
+| 已知坐标抓      | `grasp_object_at`                                                      |
+| 抓完再递到手上    | `grasp_and_handover`                                                   |
+| 已经抓住、只要递   | `handover_to_hand`                                                     |
+| 任意物体 / VLM | 先设 `vision_llm.enabled: true`，再用 `propose_grasp_part` → `grasp_object` |
 
 
-推荐先到观察位再抓；`grasp_detected_bottle` 默认会自己扫视。
+推荐先到观察位再抓；`grasp_detected_bottle` 默认会自己扫视（YOLO）。
 
 ```bash
 python3 -m arm_agent call grasp_detected_bottle

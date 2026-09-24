@@ -138,7 +138,9 @@ class Skills:
         return result
 
     def grasp_object_at(self, x, y, z, max_velocity=None):
-        """已弃用：改走几何抓取，不再用固定侧抓 + loop。"""
+        """给定 xyz 几何抓取。YOLO 模式走开环接近+合爪，不再转 VLM。"""
+        if not self.cfg.use_vlm():
+            return self._grasp_object_at_once(x, y, z, max_velocity=max_velocity)
         return self.grasp_object(
             query=None,
             search=True,
@@ -464,7 +466,9 @@ class Skills:
             loop.stop()
 
     def search_bottle(self, max_velocity=None):
-        """兼容旧工具：扫视找瓶/罐类物体。"""
+        """扫视找瓶。YOLO 读 /all_detected_objects；VLM 模式才走 detect_scene。"""
+        if not self.cfg.use_vlm():
+            return self._search_yolo(max_velocity=max_velocity)
         found = self.search_objects(
             query="bottle can cup mug tin 瓶子 罐子 杯子",
             max_velocity=max_velocity,
@@ -475,8 +479,134 @@ class Skills:
             found["error"] = found.get("error") or "no bottle detected after searching"
         return found
 
+    def _search_yolo(self, max_velocity=None):
+        """依次到观察位，用 detector_mdepth YOLO 找瓶。"""
+        search_cfg = self.cfg.search or {}
+        poses = list(search_cfg.get("poses") or ["watch", "watch_alt_left", "watch_alt_right"])
+        settle_s = float(search_cfg.get("settle_s", 0.4))
+        wait = float(search_cfg.get("detect_wait", 2.5))
+        vel = max_velocity
+        if vel is None:
+            vel = float(self.cfg.motion.get("default_joint_velocity", 0.5))
+
+        steps = []
+        last_det = None
+        for name in poses:
+            raise_if_cancelled()
+            if name not in self.cfg.named_poses:
+                steps.append({"pose": name, "ok": False, "error": "unknown pose"})
+                continue
+            if hasattr(self.perception, "clear_bottles"):
+                self.perception.clear_bottles()
+            moved = self.robot.move_to_named_pose(name, max_velocity=vel)
+            if not moved.get("ok"):
+                steps.append({"pose": name, "ok": False, "move": moved})
+                return {
+                    "ok": False,
+                    "found": False,
+                    "error": "search aborted: failed to move to {}".format(name),
+                    "pose": name,
+                    "steps": steps,
+                    "move": moved,
+                    "source": "yolo",
+                    "stage": "search",
+                }
+            if settle_s > 0:
+                cancel_sleep(settle_s)
+            det = self.perception.detect_bottles(wait=wait)
+            last_det = det
+            bottles = det.get("bottles") or []
+            bottle = None
+            if bottles:
+                bottle = max(bottles, key=lambda b: float(b.get("confidence", 0.0)))
+            step = {
+                "pose": name,
+                "ok": bool(bottle),
+                "count": det.get("count", 0),
+                "source": "yolo",
+                "move": {"ok": True, "message": moved.get("message")},
+            }
+            if bottle:
+                step["bottle"] = bottle
+            elif det.get("error"):
+                step["error"] = det.get("error")
+            steps.append(step)
+            if bottle:
+                return {
+                    "ok": True,
+                    "found": True,
+                    "message": "YOLO found {} at pose '{}'".format(
+                        bottle.get("class_name", "bottle"), name
+                    ),
+                    "pose": name,
+                    "bottle": bottle,
+                    "object": bottle,
+                    "source": "yolo",
+                    "tried": [s["pose"] for s in steps],
+                    "steps": steps,
+                    "detection": det,
+                }
+        return {
+            "ok": False,
+            "found": False,
+            "error": "no bottle detected after searching",
+            "tried": poses,
+            "steps": steps,
+            "detection": last_det,
+            "source": "yolo",
+            "stage": "search",
+        }
+
     def grasp_detected_bottle(self, max_velocity=None, search=True):
-        """兼容旧工具：走通用 VLM 抓取，目标为瓶/罐类。"""
+        """抓瓶。YOLO：search_bottle + grasp_object_at。VLM：grasp_object。"""
+        if not self.cfg.use_vlm():
+            found_at = None
+            bottle = None
+            extra = {"source": "yolo"}
+            if search:
+                found = self.search_bottle(max_velocity=max_velocity)
+                extra["search"] = {
+                    "ok": found.get("ok"),
+                    "found": found.get("found"),
+                    "pose": found.get("pose"),
+                    "tried": found.get("tried"),
+                }
+                if not found.get("ok"):
+                    found["stage"] = found.get("stage") or "search"
+                    found.update(extra)
+                    return found
+                bottle = found.get("bottle") or found.get("object")
+                found_at = found.get("pose")
+            else:
+                det = self.perception.detect_bottles()
+                extra["detection"] = {
+                    "ok": det.get("ok"),
+                    "count": det.get("count"),
+                    "error": det.get("error"),
+                }
+                bottles = det.get("bottles") or []
+                if bottles:
+                    bottle = max(bottles, key=lambda b: float(b.get("confidence", 0.0)))
+                elif hasattr(self.perception, "best_bottle"):
+                    bottle = self.perception.best_bottle()
+                if not bottle:
+                    return {
+                        "ok": False,
+                        "error": det.get("error") or "no bottle detected",
+                        "stage": "search",
+                        "detection": det,
+                        "source": "yolo",
+                    }
+            result = self.grasp_object_at(
+                float(bottle["x"]), float(bottle["y"]), float(bottle["z"]),
+                max_velocity=max_velocity,
+            )
+            result["bottle"] = bottle
+            result["object"] = bottle
+            if found_at:
+                result["found_at"] = found_at
+            result.update(extra)
+            return result
         result = self.grasp_object(
             query="bottle can cup mug tin 瓶子 罐子 杯子",
             search=search,
@@ -487,11 +617,14 @@ class Skills:
         return result
 
     def search_objects(self, query=None, max_velocity=None, require_reliable=True):
-        """扫视观察位，每处 VLM detect_scene，直到匹配 query。
-
-        require_reliable=True 时：xy 出工作空间才换观察位。
-        z_repaired / clipped_top 仍可用（躺瓶贴桌很常见）。
-        """
+        """扫视观察位。YOLO 模式等同 search_bottle；VLM 才逐位 detect_scene。"""
+        if not self.cfg.use_vlm():
+            found = self._search_yolo(max_velocity=max_velocity)
+            if found.get("bottle") and not found.get("object"):
+                found["object"] = found["bottle"]
+            if query:
+                found["query"] = query
+            return found
         search_cfg = self.cfg.search or {}
         poses = list(search_cfg.get("poses") or ["watch", "watch_alt_left", "watch_alt_right"])
         settle_s = float(search_cfg.get("settle_s", 0.4))
@@ -1434,7 +1567,25 @@ class Skills:
         y=None,
         z=None,
     ):
-        """检测 3D → LLM/VLM 定 mode/抓点 → 接近后重测 → 直线合爪。"""
+        """检测 3D → 抓取。YOLO 模式：几何 grasp_object_at，不调 VLM。"""
+        if not self.cfg.use_vlm():
+            extra = {"source": "yolo"}
+            if near_xyz is not None:
+                extra["redirected_from"] = "grasp_object_at"
+                extra["near_xyz"] = [float(v) for v in near_xyz[:3]]
+            xyz_given = x is not None and y is not None and z is not None
+            if xyz_given:
+                result = self.grasp_object_at(x, y, z, max_velocity=max_velocity)
+            elif near_xyz is not None:
+                result = self.grasp_object_at(
+                    near_xyz[0], near_xyz[1], near_xyz[2], max_velocity=max_velocity
+                )
+            else:
+                result = self.grasp_detected_bottle(
+                    max_velocity=max_velocity, search=search
+                )
+            result.update(extra)
+            return result
         vcfg = self.cfg.vision_llm or {}
         max_attempts = int(vcfg.get("max_grasp_attempts", 2))
         attempts = []
@@ -1686,12 +1837,12 @@ class Skills:
     def _bottle_vs_ee(self, state, wait_bottles=0.0):
         ee, _ = self._current_xyz(state)
         if wait_bottles and wait_bottles > 0:
-            if hasattr(self.perception, "detect_scene"):
+            if self.cfg.use_vlm() and hasattr(self.perception, "detect_scene"):
                 self.perception.detect_scene(wait=float(wait_bottles))
             elif hasattr(self.perception, "detect_bottles"):
                 self.perception.detect_bottles(wait=float(wait_bottles))
         bottles = []
-        if hasattr(self.perception, "cached_objects"):
+        if self.cfg.use_vlm() and hasattr(self.perception, "cached_objects"):
             bottles = self.perception.cached_objects(max_age=2.5)
         if not bottles and hasattr(self.perception, "cached_bottles"):
             bottles = self.perception.cached_bottles(max_age=2.5)
@@ -1823,11 +1974,19 @@ class Skills:
                 self._persist_grasp(est.get("ee_xyz") or [0.0, 0.0, 0.08])
         else:
             self._clear_persisted_grasp()
-        hint = (
-            "夹着物体。用户要递过来用 grasp_and_handover（跳过搜索）或 handover_to_hand。"
-            if holding else
-            "没夹着。桌上有物体时用 propose_grasp_part / grasp_object；要瓶子也可用 grasp_and_handover。"
-        )
+        if holding:
+            hint = (
+                "夹着物体。用户要递过来用 grasp_and_handover（跳过搜索）或 handover_to_hand。"
+            )
+        elif self.cfg.use_vlm():
+            hint = (
+                "没夹着。桌上有物体时用 propose_grasp_part / grasp_object；要瓶子也可用 grasp_and_handover。"
+            )
+        else:
+            hint = (
+                "没夹着。用 detect_bottles 或 search_bottle 找瓶，再 grasp_detected_bottle。"
+                "禁止 detect_scene / propose_grasp_part / ask_vlm。"
+            )
         return {
             "ok": bool(state.get("ok")),
             "connected": state.get("connected"),

@@ -27,8 +27,12 @@ class ArmRuntime:
         self.skills = Skills(self.robot, self.kinematics, self.perception, cfg)
         if not mock:
             from .stack import StackManager
+            from .episode_recorder import EpisodeRecorderBridge
 
             self.stack = StackManager(cfg, robot=self.robot)
+            self.recorder = EpisodeRecorderBridge(self.robot, self.kinematics, cfg)
+        else:
+            self.recorder = None
 
 
 def create_runtime(config_path=None, mock=False) -> ArmRuntime:

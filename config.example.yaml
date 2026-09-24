@@ -129,8 +129,9 @@ llm:
   temperature: 0.2
   max_tokens: 2048
 
-# 视觉大模型（与对话 llm 分离）。DeepSeek-chat 不看图；检测/抓取规划走 Qwen-VL。
+# 视觉大模型。enabled: false 时抓取走腕部 YOLO，不调用 Qwen-VL。
 vision_llm:
+  enabled: false
   base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
   model: qwen-vl-plus
   api_key: ""
@@ -147,3 +148,8 @@ vision_llm:
 stack:
   kill_script: /home/ap/kill_robot_all.sh
   start_script: /home/ap/start_arm_dev.sh
+
+recording:
+  fps: 15
+  out: /home/ap/robot_ws/src/piper_lerobot/raw
+  script: /home/ap/robot_ws/src/piper_lerobot/scripts/record_episode.py

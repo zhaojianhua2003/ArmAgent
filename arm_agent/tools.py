@@ -198,7 +198,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "detect_bottles",
-            "description": "兼容旧接口：检测瓶/罐类。通用场景请用 detect_scene。返回 robot_base_link 下 xyz。",
+            "description": "腕部 YOLO（detector_mdepth）检测瓶/杯 3D，话题 /all_detected_objects。返回 robot_base_link 下 xyz。抓瓶子前先调用；不要用 VLM。",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -206,7 +206,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "detect_scene",
-            "description": "拍腕部相机：VLM 给整物 label + bbox，深度+TF 给 robot_base_link xyz。不含抓取部位。抓东西必须先 propose_grasp_part 拿到要夹的那一块，再 grasp_object。",
+            "description": "检测桌上物体 3D。当前默认是 YOLO（与 detect_bottles 相同）。抓瓶子请用 detect_bottles，不要当 VLM 用。",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -264,7 +264,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "search_objects",
-            "description": "当前视野找不到目标时，依次到 watch / 左 / 右观察位并用 VLM 检测。query 为物体描述（如红杯子）；空则返回最先看到的物体。",
+            "description": "当前视野找不到目标时，依次到 watch / 左 / 右观察位并用 YOLO 检测瓶子。抓瓶请优先 search_bottle。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -309,7 +309,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_object",
-            "description": "执行抓取。先 propose_grasp_part 拿到部位 xyz，再按姿态传 mode（竖直 side，躺倒/扁平 topdown），并把 part 的 x,y,z 传入。禁止自己编坐标，禁止换成另一种抓法，禁止自己拼笛卡尔。",
+            "description": "执行抓取。当前 YOLO 模式：不传 xyz 时等同 grasp_detected_bottle；传入 x,y,z 则几何抓取。抓瓶子请优先 grasp_detected_bottle。禁止自己编坐标。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -362,7 +362,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_object_at",
-            "description": "【已弃用】旧固定侧抓+loop。抓物体必须用 grasp_object(query=...)。若仍调用会自动改走 grasp_object。",
+            "description": "在给定 robot_base_link xyz 上几何抓取（开爪、径向接近、合爪）。坐标必须来自 detect_bottles / search_bottle。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -378,7 +378,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "search_bottle",
-            "description": "兼容旧接口：扫视找瓶/罐。通用目标请用 search_objects。",
+            "description": "扫视观察位并用腕部 YOLO 找瓶/杯。当前视野看不到瓶子时调用。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -395,7 +395,7 @@ TOOL_SPECS: List[dict] = [
         "type": "function",
         "function": {
             "name": "grasp_detected_bottle",
-            "description": "兼容旧接口：抓瓶/罐（内部走 grasp_object + VLM 规划）。抓任意物体请直接用 grasp_object。",
+            "description": "用腕部 YOLO 找瓶并几何抓取（search_bottle + grasp_object_at）。用户说抓瓶子时优先调用这个。不要走 VLM。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -518,11 +518,49 @@ TOOL_SPECS: List[dict] = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_recording",
+            "description": "开始固定帧率采集：只录两路 RGB（腕部 color.mp4 + 第三人称 color3.mp4）和关节/末端。录制进程未开会自动拉起。采集抓瓶子/演示前先调用；task 写进元数据。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "自然语言任务描述，例如 pick the bottle and place it",
+                    }
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_recording",
+            "description": "结束并保存当前采集。两路 RGB 会自动转成电脑可播的 H.264。成功后把 wrist_rgb / third_rgb 路径告诉用户。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discard_recording",
+            "description": "丢弃当前未保存的采集 episode（失败重试、用户取消时）。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
 ]
 
 
-def openai_tools() -> List[dict]:
-    return TOOL_SPECS
+VLM_ONLY_TOOLS = {"ask_vlm", "propose_grasp_part"}
+
+
+def openai_tools(use_vlm: bool = False) -> List[dict]:
+    if use_vlm:
+        return TOOL_SPECS
+    return [t for t in TOOL_SPECS if t["function"]["name"] not in VLM_ONLY_TOOLS]
 
 
 def tool_names() -> List[str]:
@@ -751,14 +789,7 @@ class ToolDispatcher:
         }
 
     def grasp_object_at(self, x, y, z):
-        # 旧工具仍被 LLM 误调时，改走通用 VLM 抓取，避免再次进入 loop 侧抓
-        return self.rt.skills.grasp_object(
-            query=None,
-            object_id=None,
-            search=True,
-            max_velocity=None,
-            near_xyz=[float(x), float(y), float(z)],
-        )
+        return self.rt.skills.grasp_object_at(x, y, z)
 
     def search_bottle(self, max_velocity: float = None):
         return self.rt.skills.search_bottle(max_velocity=max_velocity)
@@ -790,3 +821,18 @@ class ToolDispatcher:
 
     def restart_robot_stack(self):
         return self.rt.stack.restart_full()
+
+    def start_recording(self, task: str):
+        if self.rt.recorder is None:
+            return {"ok": False, "error": "recording unavailable in mock mode"}
+        return self.rt.recorder.start(task=task)
+
+    def save_recording(self):
+        if self.rt.recorder is None:
+            return {"ok": False, "error": "recording unavailable in mock mode"}
+        return self.rt.recorder.save()
+
+    def discard_recording(self):
+        if self.rt.recorder is None:
+            return {"ok": False, "error": "recording unavailable in mock mode"}
+        return self.rt.recorder.discard()

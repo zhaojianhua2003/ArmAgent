@@ -61,15 +61,13 @@ IK 注意：ikpy 链长度为 9，`joint_angles[1:7]` 才是 6 轴。
 
 | 节点 / 模块 | 话题 / API | Agent |
 |---|---|---|
-| `detector_mdepth.py` | `/all_detected_objects` JSON | `detect_bottles`（回退） |
-| `camera_snap` + Qwen-VL | 腕部 RGB-D + 视觉 API | `detect_scene` / `propose_grasp_part` |
+| `detector_mdepth.py` | `/all_detected_objects` JSON | `detect_bottles` / `grasp_detected_bottle`（默认） |
+| `camera_snap` + Qwen-VL | 腕部 RGB-D + 视觉 API | `detect_scene` / `propose_grasp_part`（需 `vision_llm.enabled: true`） |
 | `vlm.propose_grasp_part` | 抓取部位 bbox → 深度+TF xyz | `propose_grasp_part` / `grasp_object` |
 | `hand_detector.py` | `/hands_positions` | `detect_hands` |
 | `hand_detector_3.py` | `/hands_positions_3` | 合并进 `detect_hands` |
 
-`detect_scene`：VLM 出整物 label + 2D bbox，深度中值 + TF 得到 `robot_base_link` xyz。  
-`propose_grasp_part`：VLM 标出夹爪应捏的部位 bbox，反投影成抓点 xyz。  
-`grasp_object`：用部位 xyz + LLM 给的 mode 做几何接近/抓取。
+默认抓取走 YOLO：`detect_bottles` → `grasp_detected_bottle`（几何接近合爪）。`detect_scene` / `propose_grasp_part` 仅在 `vision_llm.enabled: true` 时调用 Qwen-VL。
 
 JSON 字段（旧 YOLO）：`bottles[].position_robot_base_link.{x,y,z}`、`confidence`。
 
@@ -84,3 +82,17 @@ JSON 字段（旧 YOLO）：`bottles[].position_robot_base_link.{x,y,z}`、`conf
 | `/grasp_flow_state` | 尚未做成读取工具 |
 
 LLM 既可以用细粒度工具自己编排，也可以在 `planner_flow.py` 已启动时一键触发状态机。
+
+## 6. 采集（两路 RGB）
+
+来源：`piper_lerobot/scripts/record_episode.py`
+
+| ROS / 文件 | Agent |
+|---|---|
+| `/piper_lerobot/start` | `start_recording`（录制未开会自动拉起） |
+| `/piper_lerobot/save` | `save_recording`（保存后自动转 H.264） |
+| `/piper_lerobot/discard` | `discard_recording` |
+| `color.mp4` | 腕部 RGB `/camera/color` |
+| `color3.mp4` | 第三人称 RGB `/camera_3/color` |
+
+不录深度 / 点云。电脑直接打开 `color.mp4` / `color3.mp4` 即可播放。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""感知：订阅 graspflow 检测话题，解析瓶子 / 人手 3D 位置；VLM 场景检测。"""
+"""感知：订阅 graspflow 检测话题，解析瓶子 / 人手 3D 位置；可选 VLM 场景检测。"""
 import json
 import threading
 import time
@@ -66,6 +66,9 @@ class Perception:
 
             self._camera = CameraSnap(self.cfg)
         return self._camera
+
+    def use_vlm(self) -> bool:
+        return self.cfg.use_vlm()
 
     def _ensure_vlm(self):
         if self._vlm is None:
@@ -148,8 +151,43 @@ class Perception:
         except Exception:
             return False
 
+    def _scene_from_yolo(self, wait: float = 5.0) -> dict:
+        """把 detector_mdepth 的瓶子 3D 填成 detect_scene 同款 objects。"""
+        yolo = self._detect_bottles_yolo(wait=wait)
+        objects = []
+        for i, b in enumerate(yolo.get("bottles") or []):
+            objects.append({
+                "id": i,
+                "label": b.get("class_name", "bottle"),
+                "class_name": b.get("class_name", "bottle"),
+                "confidence": float(b.get("confidence", 0.0)),
+                "x": float(b["x"]),
+                "y": float(b["y"]),
+                "z": float(b["z"]),
+                "age_s": b.get("age_s"),
+                "reliable": True,
+                "_wall": time.time(),
+            })
+        with self._lock:
+            self._objects = objects
+            self._objects_wall = time.time()
+        public = [self._llm_scene_object(o) for o in objects]
+        ok = bool(public)
+        return {
+            "ok": ok,
+            "count": len(public),
+            "objects": public,
+            "bottles": yolo.get("bottles") or [],
+            "skipped": [],
+            "source": "yolo",
+            "message": yolo.get("message") or "YOLO detected {} bottle(s)".format(len(public)),
+            "error": None if ok else (yolo.get("error") or "YOLO saw no bottles with valid 3D"),
+        }
+
     def detect_scene(self, wait: float = None) -> dict:
-        """拍照 → Qwen-VL 出 label+2D 框 → 深度+TF 得到 robot_base_link 3D。"""
+        """拍照检测。YOLO 模式读 /all_detected_objects；VLM 模式走 Qwen-VL。"""
+        if not self.use_vlm():
+            return self._scene_from_yolo(wait=5.0 if wait is None else float(wait))
         vcfg = self.cfg.vision_llm or {}
         if wait is None:
             wait = float(vcfg.get("snapshot_timeout", 5.0))
@@ -338,7 +376,45 @@ class Perception:
         wait=None,
         gripper=None,
     ) -> dict:
-        """问 VLM 该捏物体哪一块，把部位 bbox 反投影成 robot_base_link xyz。"""
+        """问 VLM 该捏物体哪一块。YOLO 模式直接返回检测 3D，不调视觉模型。"""
+        if not self.use_vlm():
+            det = self.detect_bottles(wait=5.0 if wait is None else float(wait))
+            bottles = det.get("bottles") or []
+            bottle = None
+            if object_id is not None:
+                for b in bottles:
+                    if b.get("id") == object_id:
+                        bottle = b
+                        break
+                if bottle is None and 0 <= int(object_id) < len(bottles):
+                    bottle = bottles[int(object_id)]
+            if bottle is None and bottles:
+                bottle = max(bottles, key=lambda b: float(b.get("confidence", 0.0)))
+            if not bottle:
+                return {
+                    "ok": False,
+                    "found": False,
+                    "query": query,
+                    "source": "yolo",
+                    "error": det.get("error") or "YOLO 没有有效 3D 瓶子",
+                    "detection": det,
+                }
+            return {
+                "ok": True,
+                "found": True,
+                "query": query,
+                "object_id": object_id,
+                "object_label": bottle.get("class_name", "bottle"),
+                "part": part_hint or "body",
+                "part_label": bottle.get("class_name", "bottle"),
+                "why": "YOLO 3D from /all_detected_objects",
+                "x": float(bottle["x"]),
+                "y": float(bottle["y"]),
+                "z": float(bottle["z"]),
+                "source": "yolo",
+                "object": bottle,
+                "hint": "use these xyz with grasp_object_at / grasp_detected_bottle",
+            }
         try:
             cam = self._ensure_camera()
             vlm = self._ensure_vlm()
@@ -498,7 +574,13 @@ class Perception:
             self._last_snap = stored
 
     def ask_vlm(self, question: str, refresh: bool = False, wait: float = None, context: dict = None) -> dict:
-        """对腕部画面提问（只谈视觉事实）。默认复用最近一次 detect_scene 的图。"""
+        """对腕部画面提问。YOLO 模式禁用。"""
+        if not self.use_vlm():
+            return {
+                "ok": False,
+                "error": "VLM 已关闭。请用 detect_bottles / search_bottle / grasp_detected_bottle（YOLO）。",
+                "source": "yolo",
+            }
         vcfg = self.cfg.vision_llm or {}
         if wait is None:
             wait = float(vcfg.get("snapshot_timeout", 5.0))
@@ -571,7 +653,11 @@ class Perception:
         return _match(objs, query=query, object_id=object_id)
 
     def detect_bottles(self, wait: float = 5.0) -> dict:
-        """优先 VLM 场景检测并过滤瓶/罐；失败时回退旧 YOLO 话题。"""
+        """YOLO：/all_detected_objects。VLM 模式才走 Qwen-VL 再回退 YOLO。"""
+        if not self.use_vlm():
+            yolo = self._detect_bottles_yolo(wait=wait)
+            yolo["source"] = "yolo"
+            return yolo
         scene = self.detect_scene(wait=wait)
         if scene.get("ok") or scene.get("count", 0) > 0:
             bottles = [
